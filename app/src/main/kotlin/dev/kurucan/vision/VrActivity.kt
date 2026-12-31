@@ -392,6 +392,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             if (eff.renderScale != lastEffRenderScale) lensDirty = true
             lastEffRenderScale = eff.renderScale
             lastEffReducedEnv = eff.envEffectsReduced
+            room.setDepthOcclusion(prefs.depthOcclusion && next.ordinal <= ThermalController.Rung.RENDER_SCALE.ordinal)
             camera.applyThermalRung(next)
             post { s ->
                 s.environment.reducedEffects = eff.envEffectsReduced
@@ -574,6 +575,19 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun exit() = runOnUiThread(::finish)
 
+    override fun openMedia(item: MediaLibrary.Item) = runOnUiThread {
+        runCatching {
+            val uri = item.uri ?: run {
+                Toast.makeText(this, "Export CSV from Start → Developer tools", Toast.LENGTH_SHORT).show()
+                return@runOnUiThread
+            }
+            val mime = if (item.kind == MediaLibrary.Kind.VIDEO) "video/mp4" else "image/png"
+            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        }.onFailure {
+            Toast.makeText(this, "Could not open ${item.name}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // ---------------------------------------------------------------- input
 
     // Single-screen mode: on the GL thread.
@@ -655,6 +669,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             isCtrlPressed = e.isCtrlPressed,
             isGamepad = gamepad,
             stereo = stereo,
+            preset = AccessibilityAndController.presetFromOrdinal(prefs.controllerPresetOrdinal),
         )
         when (action) {
             AccessibilityAndController.ControllerAction.SELECT -> {
@@ -691,6 +706,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             AccessibilityAndController.ControllerAction.TOGGLE_MINIMAP -> if (down && e.repeatCount == 0) post { it.toggleMinimap() }
             AccessibilityAndController.ControllerAction.TOGGLE_KEYBOARD -> if (down && e.repeatCount == 0) post { it.toggleKeyboard() }
             AccessibilityAndController.ControllerAction.SUMMON_FOCUSED -> if (down && e.repeatCount == 0) post { it.summonFocused() }
+            AccessibilityAndController.ControllerAction.SCREENSHOT -> if (down && e.repeatCount == 0) captureScreenshot()
+            AccessibilityAndController.ControllerAction.RECENTER -> if (down && e.repeatCount == 0) recenter()
             AccessibilityAndController.ControllerAction.FOCUS_PREV -> if (down && e.repeatCount == 0) post { it.cycleFocus(-1) }
             AccessibilityAndController.ControllerAction.FOCUS_NEXT -> if (down && e.repeatCount == 0) post { it.cycleFocus(1) }
             AccessibilityAndController.ControllerAction.DPAD_LEFT,
@@ -933,7 +950,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         glViewport(0, 0, width, height)
         val t = tan(MONO_FOV / 2 * PI / 180).toFloat()
         val a = t * width / height
-        drawEye(s, -a, -t, a, t, 0f)
+        drawEye(s, -a, -t, a, t, 0f, sbsEye = -1)
     }
 
     private fun drawStereo(s: Scene) {
@@ -945,8 +962,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val w = target.width / 2
         for (eye in 0..1) {
             glViewport(eye * w, 0, w, target.height)
-            if (eye == 0) drawEye(s, -lens.outer, -lens.vertical, lens.inner, lens.vertical, -half)
-            else drawEye(s, -lens.inner, -lens.vertical, lens.outer, lens.vertical, half)
+            if (eye == 0) drawEye(s, -lens.outer, -lens.vertical, lens.inner, lens.vertical, -half, sbsEye = 0)
+            else drawEye(s, -lens.inner, -lens.vertical, lens.outer, lens.vertical, half, sbsEye = 1)
         }
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
         glViewport(0, 0, width, height)
@@ -965,7 +982,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         glDisableVertexAttribArray(1)
     }
 
-    private fun drawEye(s: Scene, l: Float, b: Float, r: Float, t: Float, eyeX: Float, head: FloatArray = headM) {
+    private fun drawEye(s: Scene, l: Float, b: Float, r: Float, t: Float, eyeX: Float, head: FloatArray = headM, sbsEye: Int = -1) {
         tans[0] = l; tans[1] = b; tans[2] = r; tans[3] = t
         Matrix.frustumM(proj, 0, l * NEAR, r * NEAR, b * NEAR, t * NEAR, NEAR, 50f)
         Matrix.transposeM(view4, 0, head, 0)
@@ -974,7 +991,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         shiftScratch[12] = -eyeX
         Matrix.multiplyMM(eyeViewScratch, 0, shiftScratch, 0, view4, 0)
         Matrix.multiplyMM(viewProj, 0, proj, 0, eyeViewScratch, 0)
-        s.draw(head, viewProj, tans)
+        s.draw(head, viewProj, tans, sbsEye)
     }
 
     // ---------------------------------------------------------------- demo video

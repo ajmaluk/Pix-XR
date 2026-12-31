@@ -283,4 +283,24 @@ void main(){
   c += (hash(vec3(gl_FragCoord.xy,3.0))-0.5)/170.0; // break up color banding
   o = vec4(clamp(c*(uKind==1?1.0:0.86),0.0,1.0),1.0);
 }"""
+
+    /** Real 180° hemisphere / 360° equirectangular sphere projection shader. */
+    const val SPHERE_V = """#version 300 es
+in vec3 aPos; in vec2 aUv; out vec2 vUv;
+uniform mat4 uViewProj; uniform vec3 uCenter; uniform float uRadius;
+void main(){
+  vUv = aUv;
+  gl_Position = uViewProj * vec4(uCenter + aPos * uRadius, 1.0);
+}"""
+
+    fun sphereF(external: Boolean) = """#version 300 es
+${if (external) "#extension GL_OES_EGL_image_external_essl3 : require" else ""}
+precision highp float;
+in vec2 vUv; out vec4 o;
+uniform ${if (external) "samplerExternalOES" else "sampler2D"} uTex;
+uniform vec2 uUvBias, uUvScale; uniform float uAlpha;
+void main(){
+  vec2 uv = vUv * uUvScale + uUvBias;
+  o = vec4(texture(uTex, uv).rgb, uAlpha);
+}"""
 }

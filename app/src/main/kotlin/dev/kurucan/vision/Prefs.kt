@@ -51,6 +51,14 @@ class Prefs(context: Context) {
     var devTools by bool("devTools", false)
     /** Once setup finishes (or user starts VR), skip straight to the clean 1-screen Ready hub on launch. */
     var setupComplete by bool("setupComplete", false)
+    /** Opt-in ARCore automatic depth occlusion (only activates on devices supporting DepthMode.AUTOMATIC). */
+    var depthOcclusion by bool("depthOcclusion", false)
+    /** Serialized local persistent room anchors (SpatialAnchorStore, zero cloud/network). */
+    var anchorsData: String
+        get() = store.getString("anchorsData", "") ?: ""
+        set(value) = store.edit().putString("anchorsData", value).apply()
+    /** Remappable controller preset (0 Standard, 1 One-Handed, 2 Gamepad Pro). */
+    var controllerPresetOrdinal by int("controllerPresetOrdinal", 0, 0..AccessibilityAndController.ControllerPreset.entries.lastIndex)
 
     private fun bool(key: String, default: Boolean) = object : ReadWriteProperty<Prefs, Boolean> {
         override fun getValue(thisRef: Prefs, property: KProperty<*>) = store.getBoolean(key, default)

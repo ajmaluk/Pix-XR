@@ -115,14 +115,18 @@ class Room(private val context: Context) {
                 s.cameraConfig = it
                 Log.i(TAG, "camera: texture=${it.textureSize} image=${it.imageSize}")
             }
+            val depthOk = runCatching { s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) }.getOrDefault(false)
+            depthSupported = depthOk
             s.configure(
                 Config(s).apply {
                     updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                     planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
                     lightEstimationMode = Config.LightEstimationMode.DISABLED
                     focusMode = Config.FocusMode.AUTO
+                    depthMode = if (depthOk && depthOcclusionEnabled) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
                 },
             )
+            Log.i(TAG, "ARCore depth supported=$depthOk")
             session = s
             true
         }
@@ -168,6 +172,46 @@ class Room(private val context: Context) {
     }
 
     private var findingPlanes = true
+    @Volatile var depthSupported: Boolean = false
+        private set
+    @Volatile var depthOcclusionEnabled: Boolean = false
+        private set
+
+    fun setDepthOcclusion(on: Boolean) {
+        val want = on && depthSupported
+        if (want == depthOcclusionEnabled) return
+        depthOcclusionEnabled = want
+        val s = session ?: return
+        runCatching {
+            s.configure(s.config.apply {
+                depthMode = if (want) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
+            })
+            Log.i(TAG, "ARCore depth occlusion ${if (want) "on" else "off"}")
+        }.onFailure {
+            Log.w(TAG, "ARCore depth config failed", it)
+            depthOcclusionEnabled = false
+        }
+    }
+
+    /** Samples real ARCore depth at normalized image coord (0..1) if depth mode is active; null if unavailable. */
+    fun sampleDepthMeters(normX: Float, normY: Float): Float? {
+        if (!depthOcclusionEnabled || !running) return null
+        val f = frame ?: return null
+        return runCatching {
+            f.acquireDepthImage16Bits().use { img ->
+                val x = (normX.coerceIn(0f, 1f) * (img.width - 1)).toInt()
+                val y = (normY.coerceIn(0f, 1f) * (img.height - 1)).toInt()
+                val plane = img.planes[0]
+                val pos = y * plane.rowStride + x * plane.pixelStride
+                val buf = plane.buffer
+                if (pos + 1 >= buf.limit()) return@use null
+                val lo = buf.get(pos).toInt() and 0xFF
+                val hi = buf.get(pos + 1).toInt() and 0xFF
+                val mm = lo or (hi shl 8)
+                if (mm <= 0) null else mm / 1000f
+            }
+        }.getOrNull()
+    }
 
     /**
      * Plane finding is ARCore's most CPU-hungry task. It is turned off after scanning: found walls remain,

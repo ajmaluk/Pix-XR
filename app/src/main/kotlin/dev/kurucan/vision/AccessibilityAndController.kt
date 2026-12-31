@@ -24,6 +24,12 @@ object AccessibilityAndController {
         fun easeFactor(defaultEase: Float): Float = if (reducedMotion) 1f else defaultEase
     }
 
+    enum class ControllerPreset(val label: String) {
+        STANDARD("Standard"),
+        ONE_HANDED("One-Handed"),
+        GAMEPAD_PRO("Gamepad Pro"),
+    }
+
     enum class ControllerAction {
         NONE,
         SELECT,
@@ -39,13 +45,29 @@ object AccessibilityAndController {
         DPAD_UP,
         DPAD_DOWN,
         FORWARD_TO_APP,
+        SCREENSHOT,
+        RECENTER,
     }
 
-    fun mapKey(keyCode: Int, isCtrlPressed: Boolean = false, isGamepad: Boolean = false, stereo: Boolean = true): ControllerAction {
+    fun presetFromOrdinal(ordinal: Int): ControllerPreset =
+        ControllerPreset.entries.getOrElse(ordinal.coerceIn(0, ControllerPreset.entries.lastIndex)) { ControllerPreset.STANDARD }
+
+    fun nextPreset(current: ControllerPreset): ControllerPreset =
+        ControllerPreset.entries[(current.ordinal + 1) % ControllerPreset.entries.size]
+
+    fun mapKey(
+        keyCode: Int,
+        isCtrlPressed: Boolean = false,
+        isGamepad: Boolean = false,
+        stereo: Boolean = true,
+        preset: ControllerPreset = ControllerPreset.STANDARD,
+    ): ControllerAction {
         if (isCtrlPressed) {
             when (keyCode) {
                 KeyEvent.KEYCODE_K -> return ControllerAction.TOGGLE_KEYBOARD
                 KeyEvent.KEYCODE_M -> return ControllerAction.TOGGLE_MINIMAP
+                KeyEvent.KEYCODE_R -> return ControllerAction.RECENTER
+                KeyEvent.KEYCODE_S -> return ControllerAction.SCREENSHOT
             }
         }
         return when (keyCode) {
@@ -53,10 +75,18 @@ object AccessibilityAndController {
             KeyEvent.KEYCODE_VOLUME_DOWN -> if (stereo) ControllerAction.HOME else ControllerAction.NONE
             KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_HEADSETHOOK -> ControllerAction.SELECT
             KeyEvent.KEYCODE_BUTTON_B -> ControllerAction.BACK_OR_EXIT
-            KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_Y -> ControllerAction.HOME
-            KeyEvent.KEYCODE_BUTTON_X -> ControllerAction.TOGGLE_MINIMAP
-            KeyEvent.KEYCODE_BUTTON_L1 -> ControllerAction.FOCUS_PREV
-            KeyEvent.KEYCODE_BUTTON_R1 -> ControllerAction.FOCUS_NEXT
+            KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_Y ->
+                if (preset == ControllerPreset.GAMEPAD_PRO && keyCode == KeyEvent.KEYCODE_BUTTON_Y) ControllerAction.RECENTER
+                else ControllerAction.HOME
+            KeyEvent.KEYCODE_BUTTON_X ->
+                if (preset == ControllerPreset.ONE_HANDED) ControllerAction.SUMMON_FOCUSED
+                else ControllerAction.TOGGLE_MINIMAP
+            KeyEvent.KEYCODE_BUTTON_L1 ->
+                if (preset == ControllerPreset.ONE_HANDED) ControllerAction.HOME
+                else ControllerAction.FOCUS_PREV
+            KeyEvent.KEYCODE_BUTTON_R1 ->
+                if (preset == ControllerPreset.GAMEPAD_PRO) ControllerAction.SCREENSHOT
+                else ControllerAction.FOCUS_NEXT
             KeyEvent.KEYCODE_BUTTON_L2 -> ControllerAction.SUMMON_FOCUSED
             KeyEvent.KEYCODE_BUTTON_R2 -> ControllerAction.TOGGLE_KEYBOARD
             KeyEvent.KEYCODE_DPAD_LEFT -> if (isGamepad) ControllerAction.DPAD_LEFT else ControllerAction.FORWARD_TO_APP

@@ -137,7 +137,7 @@ class WorkspaceStore(
 
     companion object {
         const val DEFAULT_MAX_LAYOUTS = 8
-        val DEFAULT_PRESETS = listOf("Desk", "Living", "Cinema")
+        val DEFAULT_PRESETS = listOf("Desk", "Living", "Cinema", "Dual Desk", "Triple Wall")
 
         private fun sanitizeName(name: String): String = name.trim().replace('|', '_').take(24)
         private fun enc(s: String): String = s.replace("%", "%25").replace("|", "%7C").replace("\n", " ")

@@ -21,7 +21,7 @@ import kotlin.math.sin
 
 /** The whole UI: home view, app windows, pointer. Runs only on the GL thread. */
 class Scene(
-    context: Context,
+    private val appContext: Context,
     private val prefs: Prefs,
     private val shell: ShellClient,
     private val thermal: ThermalGuard,
@@ -40,16 +40,18 @@ class Scene(
         fun reconnect()
         fun volume(step: Int): String
         fun captureScreenshot()
+        fun openMedia(item: MediaLibrary.Item)
         fun exit()
     }
 
-    private enum class Tab { APPS, ENVIRONMENTS, SETTINGS }
+    private enum class Tab { APPS, ENVIRONMENTS, SETTINGS, HUB }
+    private enum class HubSection(val label: String) { ALERTS("Alerts"), FILES("Files"), COMMANDS("EN/ML"), ANCHORS("Anchors") }
 
     private val quad = Program(Shaders.QUAD_V, Shaders.quadF(false))
     private val quadExternal = Program(Shaders.QUAD_V, Shaders.quadF(true))
     private val unit = Gl.buffer(floatArrayOf(-.5f, -.5f, .5f, -.5f, -.5f, .5f, .5f, .5f))
     val environment = Environment(::drawUnit)
-    private val text = TextPainter(context)
+    private val text = TextPainter(appContext)
 
     private val home = Panel(dist = 2f)
     private val tabs = Panel(yaw = 29f, dist = 2f)
@@ -91,6 +93,12 @@ class Scene(
     private val windows = ArrayList<AppWindow>()
     private val windowLifecycle = WindowLifecycle(maxWindows = MAX_WINDOWS)
     private val workspaceStore = WorkspaceStore().also { it.loadFrom(prefs.workspacesData) }
+    private val anchorStore = SpatialAnchorStore().also { it.loadFrom(prefs.anchorsData) }
+    val notifications = NotificationsPanel()
+    private val sphereRenderer = SphereRenderer()
+    private var hubSection = HubSection.ALERTS
+    private var cachedMedia: List<MediaLibrary.Item> = emptyList()
+    private var currentSbsEye = -1
     private var palmSummonFired = false
     private var focused: AppWindow? = null
     private var homeVisible = true
@@ -238,11 +246,15 @@ class Scene(
     }
 
     private fun buildTabs(): Unit = tabs.rebuild {
-        tabs.add(Element(0f, 0f, 0.19f, 0.72f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        button(tabs, Glyph.APPS, 0f, 0.255f, 0.15f, tab == Tab.APPS) { show(Tab.APPS) }
-        button(tabs, Glyph.ENVIRONMENT, 0f, 0.085f, 0.15f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
-        button(tabs, Glyph.SETTINGS, 0f, -0.085f, 0.15f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
-        button(tabs, Glyph.EXIT, 0f, -0.255f, 0.15f) { host.exit() }
+        tabs.add(Element(0f, 0f, 0.19f, 0.88f, Shaders.GLASS).apply { radius = 0.095f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        button(tabs, Glyph.APPS, 0f, 0.33f, 0.145f, tab == Tab.APPS) { show(Tab.APPS) }
+        button(tabs, Glyph.ENVIRONMENT, 0f, 0.165f, 0.145f, tab == Tab.ENVIRONMENTS) { show(Tab.ENVIRONMENTS) }
+        button(tabs, Glyph.MORE, 0f, 0f, 0.145f, tab == Tab.HUB) {
+            cachedMedia = MediaLibrary.loadRecent(appContext)
+            show(Tab.HUB)
+        }
+        button(tabs, Glyph.SETTINGS, 0f, -0.165f, 0.145f, tab == Tab.SETTINGS) { show(Tab.SETTINGS) }
+        button(tabs, Glyph.EXIT, 0f, -0.33f, 0.145f) { host.exit() }
     }
 
     private fun show(next: Tab) {
@@ -258,6 +270,183 @@ class Scene(
             Tab.APPS -> buildApps()
             Tab.ENVIRONMENTS -> buildEnvironments()
             Tab.SETTINGS -> buildSettings()
+            Tab.HUB -> buildHub()
+        }
+    }
+
+    private fun buildHub() {
+        val w = 1.44f
+        home.add(Element(0f, 0f, w, 1.06f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        // Sub-tab selector row: Alerts / Files / EN+ML / Anchors.
+        val sy = 0.42f
+        val segW = 0.31f
+        val segStep = 0.335f
+        HubSection.entries.forEachIndexed { i, sec ->
+            val sx = (i - 1.5f) * segStep
+            val sel = sec == hubSection
+            val badge = if (sec == HubSection.ALERTS && notifications.unreadCount() > 0) " (${notifications.unreadCount()})" else ""
+            home.add(Element(sx, sy, segW, 0.088f, Shaders.SOLID).apply {
+                radius = 0.044f
+                color = floatArrayOf(1f, 1f, 1f, if (sel) 0.32f else 0.11f)
+                onClick = {
+                    hubSection = sec
+                    if (sec == HubSection.FILES) cachedMedia = MediaLibrary.loadRecent(appContext)
+                    if (sec == HubSection.ALERTS) notifications.markAllRead()
+                    buildHome()
+                }
+            })
+            label(home, sec.label + badge, sx, sy, 0.036f, 650).z = 0.008f
+        }
+        when (hubSection) {
+            HubSection.ALERTS -> {
+                val items = notifications.list().take(6)
+                if (items.isEmpty()) {
+                    label(home, "No alerts yet", 0f, 0.05f, 0.045f, 500, alpha = 0.72f).z = 0.006f
+                } else {
+                    items.forEachIndexed { idx, entry ->
+                        val ry = 0.25f - idx * 0.105f
+                        label(home, "[${entry.kind.tag}] ${entry.text}", -w / 2 + 0.08f, ry, 0.034f, 500, 34f, align = -1f).z = 0.006f
+                    }
+                    home.add(Element(0f, -0.40f, 0.34f, 0.085f, Shaders.SOLID).apply {
+                        radius = 0.0425f
+                        color = floatArrayOf(1f, 1f, 1f, 0.16f)
+                        onClick = { notifications.clear(); buildHome() }
+                    })
+                    label(home, "Clear all", 0f, -0.40f, 0.034f, 600).z = 0.008f
+                }
+            }
+            HubSection.FILES -> {
+                if (cachedMedia.isEmpty()) {
+                    label(home, "No Pix screenshots, demos, or logs yet", 0f, 0.05f, 0.04f, 500, alpha = 0.72f).z = 0.006f
+                } else {
+                    cachedMedia.take(6).forEachIndexed { idx, item ->
+                        val ry = 0.25f - idx * 0.11f
+                        home.add(Element(0f, ry, w - 0.14f, 0.09f, Shaders.SOLID).apply {
+                            radius = 0.045f
+                            color = floatArrayOf(1f, 1f, 1f, 0.11f)
+                            onClick = { host.openMedia(item) }
+                        })
+                        label(home, "[${item.kind.badge}] ${item.name.take(28)} · ${item.sizeLabel()}", -w / 2 + 0.12f, ry, 0.032f, 550, 36f, align = -1f).z = 0.008f
+                    }
+                }
+            }
+            HubSection.COMMANDS -> {
+                label(home, "Offline command palette (mic opt-in future)", 0f, 0.29f, 0.031f, 500, 36f, alpha = 0.75f).z = 0.006f
+                val chips = VoiceCommandRouter.QUICK_CHIPS
+                val cols = 4
+                chips.forEachIndexed { idx, chip ->
+                    val r = idx / cols
+                    val c = idx % cols
+                    val cx = (c - 1.5f) * 0.335f
+                    val cy = 0.15f - r * 0.15f
+                    home.add(Element(cx, cy, 0.305f, 0.105f, Shaders.SOLID).apply {
+                        radius = 0.0525f
+                        color = if (chip.lang == "ML") floatArrayOf(0.35f, 0.75f, 0.95f, 0.22f) else floatArrayOf(1f, 1f, 1f, 0.14f)
+                        onClick = { executeCommand(VoiceCommandRouter.route(chip.phrase)) }
+                    })
+                    label(home, chip.label, cx, cy, 0.034f, 600).z = 0.008f
+                }
+            }
+            HubSection.ANCHORS -> {
+                val saved = anchorStore.all().take(4)
+                home.add(Element(-0.22f, 0.27f, 0.48f, 0.085f, Shaders.SOLID).apply {
+                    radius = 0.0425f
+                    color = floatArrayOf(0.32f, 0.78f, 0.50f, 0.30f)
+                    onClick = { saveCurrentAnchors(); buildHome() }
+                })
+                label(home, "Save window anchor", -0.22f, 0.27f, 0.033f, 650).z = 0.008f
+                home.add(Element(0.32f, 0.27f, 0.40f, 0.085f, Shaders.SOLID).apply {
+                    radius = 0.0425f
+                    color = floatArrayOf(1f, 1f, 1f, 0.15f)
+                    onClick = { anchorStore.clear(); prefs.anchorsData = ""; toast("Anchors cleared"); buildHome() }
+                })
+                label(home, "Clear all", 0.32f, 0.27f, 0.033f, 600).z = 0.008f
+                if (saved.isEmpty()) {
+                    label(home, "No local room anchors saved yet", 0f, -0.05f, 0.04f, 500, alpha = 0.72f).z = 0.006f
+                } else {
+                    saved.forEachIndexed { idx, a ->
+                        val ry = 0.10f - idx * 0.125f
+                        home.add(Element(-0.08f, ry, 1.04f, 0.095f, Shaders.SOLID).apply {
+                            radius = 0.0475f
+                            color = floatArrayOf(1f, 1f, 1f, 0.12f)
+                            onClick = { restoreAnchor(a) }
+                        })
+                        label(home, "${a.label} (${"%.1f".format(a.distanceM)}m)", -0.54f, ry, 0.034f, 550, 28f, align = -1f).z = 0.008f
+                        home.add(Element(0.54f, ry, 0.12f, 0.095f, Shaders.SOLID).apply {
+                            radius = 0.0475f
+                            color = floatArrayOf(0.95f, 0.35f, 0.35f, 0.25f)
+                            onClick = { anchorStore.remove(a.id); prefs.anchorsData = anchorStore.serialize(); buildHome() }
+                        })
+                        label(home, "×", 0.54f, ry, 0.04f, 700).z = 0.008f
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveCurrentAnchors() {
+        val target = focused ?: windows.lastOrNull()
+        if (target == null) {
+            toast("Open a window first to anchor it")
+            return
+        }
+        anchorStore.put(
+            SpatialAnchorStore.AnchorRecord(
+                id = target.app.component,
+                name = target.app.label,
+                component = target.app.component,
+                label = target.app.label,
+                x = target.panel.targetPos[0],
+                y = target.panel.targetPos[1],
+                z = target.panel.targetPos[2],
+                yawDeg = target.panel.targetYaw,
+                pitchDeg = target.panel.targetPitch,
+                scale = target.panel.targetScale,
+                distanceM = target.distance,
+                createdAtMs = System.currentTimeMillis(),
+            ),
+        )
+        prefs.anchorsData = anchorStore.serialize()
+        toast("Saved local anchor: ${target.app.label}")
+    }
+
+    private fun restoreAnchor(a: SpatialAnchorStore.AnchorRecord) {
+        val existing = windows.firstOrNull { it.app.component == a.component }
+        if (existing != null) {
+            existing.panel.targetPos[0] = a.x; existing.panel.targetPos[1] = a.y; existing.panel.targetPos[2] = a.z
+            existing.panel.targetYaw = a.yawDeg; existing.panel.targetPitch = a.pitchDeg
+            existing.panel.targetScale = a.scale; existing.distance = a.distanceM
+            existing.movedByUser = true; existing.hidden = false
+            setHome(false)
+            toast("Restored anchor: ${a.label}")
+            return
+        }
+        val entry = apps.firstOrNull { it.component == a.component }
+        if (entry != null) open(entry) else toast("App not found: ${a.label}")
+    }
+
+    fun executeCommand(cmd: VoiceCommandRouter.Command) {
+        when (cmd) {
+            VoiceCommandRouter.Command.Home -> setHome(true)
+            VoiceCommandRouter.Command.CloseFocused -> focused?.let(::close) ?: toast("No active window")
+            VoiceCommandRouter.Command.Recenter -> host.recenter()
+            VoiceCommandRouter.Command.Screenshot -> host.captureScreenshot()
+            VoiceCommandRouter.Command.ToggleCinema -> {
+                val next = if (immersionMode == ImmersionModes.Mode.CINEMA) ImmersionModes.Mode.STANDARD else ImmersionModes.Mode.CINEMA
+                applyImmersionMode(next)
+            }
+            VoiceCommandRouter.Command.ToggleMinimap -> toggleMinimap()
+            VoiceCommandRouter.Command.ToggleKeyboard -> toggleKeyboard()
+            VoiceCommandRouter.Command.Summon -> if (windows.isNotEmpty()) summonFocused() else toast("No open window")
+            VoiceCommandRouter.Command.OpenBrowser -> {
+                HudWidgets.findQuickApp(apps, HudWidgets.QuickKind.BROWSER)?.let(::open) ?: toast("Browser not found")
+            }
+            VoiceCommandRouter.Command.OpenFiles -> {
+                cachedMedia = MediaLibrary.loadRecent(appContext)
+                hubSection = HubSection.FILES
+                show(Tab.HUB)
+            }
+            VoiceCommandRouter.Command.Unknown -> toast("Command not recognized")
         }
     }
 
@@ -368,28 +557,29 @@ class Scene(
             }
             label(home, "$immersion%", 0.425f, y, 0.04f, 650).z = 0.005f
         }
-        // Saved room layouts (save/restore window poses per room).
+        // Saved room layouts (save/restore window poses across curated spatial presets).
         val ly = if (prefs.environment == Environment.CAMERA) -0.73f else -0.58f
-        home.add(Element(0f, ly, 1.26f, 0.125f, Shaders.GLASS).apply { radius = 0.0625f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        label(home, "Layouts", -0.57f, ly, 0.038f, 600, align = -1f).z = 0.005f
-        WorkspaceStore.DEFAULT_PRESETS.forEachIndexed { i, preset ->
-            val base = -0.18f + i * 0.30f
+        val presets = WorkspaceStore.DEFAULT_PRESETS
+        home.add(Element(0f, ly, 1.46f, 0.125f, Shaders.GLASS).apply { radius = 0.0625f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        val step = 0.275f
+        presets.forEachIndexed { i, preset ->
+            val base = (i - (presets.size - 1) / 2f) * step
             val saved = workspaceStore.get(preset) != null
-            home.add(Element(base, ly, 0.145f, 0.078f, Shaders.SOLID).apply {
+            home.add(Element(base - 0.02f, ly, 0.185f, 0.078f, Shaders.SOLID).apply {
                 radius = 0.039f
-                color = floatArrayOf(1f, 1f, 1f, if (saved) 0.30f else 0.11f)
+                color = floatArrayOf(1f, 1f, 1f, if (saved) 0.30f else 0.12f)
                 onClick = {
                     if (saved) restoreWorkspace(preset) else saveWorkspace(preset)
                     buildHome()
                 }
             })
-            label(home, preset, base, ly, 0.032f, 600).z = 0.008f
-            home.add(Element(base + 0.10f, ly, 0.055f, 0.078f, Shaders.SOLID).apply {
-                radius = 0.028f
-                color = floatArrayOf(0.35f, 0.78f, 0.50f, 0.25f)
+            label(home, preset, base - 0.02f, ly, 0.026f, 600).z = 0.008f
+            home.add(Element(base + 0.095f, ly, 0.048f, 0.078f, Shaders.SOLID).apply {
+                radius = 0.024f
+                color = floatArrayOf(0.35f, 0.78f, 0.50f, 0.26f)
                 onClick = { saveWorkspace(preset); buildHome() }
             })
-            label(home, "S", base + 0.10f, ly, 0.028f, 650).z = 0.008f
+            label(home, "S", base + 0.095f, ly, 0.024f, 650).z = 0.008f
         }
     }
 
@@ -629,6 +819,14 @@ class Scene(
 
     fun toast(message: String) {
         toastText = message
+        val kind = when {
+            "bridge" in message.lowercase() -> NotificationsPanel.Kind.BRIDGE
+            "warm" in message.lowercase() || "hot" in message.lowercase() -> NotificationsPanel.Kind.THERMAL
+            "screenshot" in message.lowercase() || "demo" in message.lowercase() -> NotificationsPanel.Kind.MEDIA
+            "window" in message.lowercase() || "anchor" in message.lowercase() || "layout" in message.lowercase() -> NotificationsPanel.Kind.WINDOW
+            else -> NotificationsPanel.Kind.SYSTEM
+        }
+        notifications.post(kind, message)
         toast.rebuild {
             val t = text.text(message, 600, 34f)
             val h = 0.04f * t.height / TextPainter.PX
@@ -806,6 +1004,43 @@ class Scene(
                     onClick = action
                 })
                 label(p, labelPair.first, x, optY, 0.032f, 600, 7.5f).z = 0.006f
+            }
+            // Browser window polish row (Back, Forward, Reload, Wide/Desk/Reader presets).
+            if (BrowserPolish.isBrowserComponent(win.app.component)) {
+                val brY = optY - 0.125f
+                val navCount = BrowserPolish.NAV_KEYS.size + BrowserPolish.SIZE_PRESETS.size
+                val bStep = 0.19f
+                p.add(Element(0f, brY, navCount * bStep + 0.05f, 0.095f, Shaders.GLASS).apply {
+                    radius = 0.0475f
+                    color = floatArrayOf(0f, 0f, 0f, 0.12f)
+                })
+                var col = 0
+                for ((sym, code) in BrowserPolish.NAV_KEYS) {
+                    val x = (col++ - (navCount - 1) / 2f) * bStep
+                    p.add(Element(x, brY, 0.165f, 0.075f, Shaders.SOLID).apply {
+                        radius = 0.0375f
+                        color = floatArrayOf(1f, 1f, 1f, 0.14f)
+                        onClick = {
+                            for (a in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                                shell.call { it.key(win.displayId, a, code, 0) }
+                            }
+                        }
+                    })
+                    label(p, sym, x, brY, 0.034f, 650).z = 0.006f
+                }
+                for (preset in BrowserPolish.SIZE_PRESETS) {
+                    val x = (col++ - (navCount - 1) / 2f) * bStep
+                    val active = win.pixelW == preset.widthPx && win.pixelH == preset.heightPx
+                    p.add(Element(x, brY, 0.165f, 0.075f, Shaders.SOLID).apply {
+                        radius = 0.0375f
+                        color = floatArrayOf(1f, 1f, 1f, if (active) 0.30f else 0.12f)
+                        onClick = {
+                            win.resizeTo(preset.widthPx * AppWindow.METERS_PER_PX * win.size, preset.heightPx * AppWindow.METERS_PER_PX * win.size)
+                            buildWindow(win)
+                        }
+                    })
+                    label(p, preset.label, x, brY, 0.028f, 600).z = 0.006f
+                }
             }
         }
         // Bottom-right corner: grab and drag to change width and height independently.
@@ -2030,8 +2265,24 @@ class Scene(
         }
     }
 
-    fun draw(head: FloatArray, viewProj: FloatArray, tan: FloatArray) {
+    fun draw(head: FloatArray, viewProj: FloatArray, tan: FloatArray, sbsEye: Int = -1) {
+        currentSbsEye = sbsEye
         environment.draw(head, tan, viewProj, eye)
+        // Real 180° hemisphere / 360° equirectangular projection for MEDIA_180 / MEDIA_360 / MEDIA_SBS.
+        val sphereProj = when (immersionMode) {
+            ImmersionModes.Mode.MEDIA_180, ImmersionModes.Mode.MEDIA_SBS -> SphereRenderer.Projection.HALF_180
+            ImmersionModes.Mode.MEDIA_360 -> SphereRenderer.Projection.FULL_360
+            else -> null
+        }
+        if (sphereProj != null) {
+            val activeWin = focused ?: windows.lastOrNull()
+            val sbs = if (immersionMode == ImmersionModes.Mode.MEDIA_SBS) sbsEye else -1
+            if (activeWin != null && activeWin.hasFrame) {
+                sphereRenderer.draw(sphereProj, activeWin.tex, external = true, viewProj, eye, radiusM = 6.0f, sbsEye = sbs, alpha = 1f)
+            } else if (environment.texture != 0) {
+                sphereRenderer.draw(sphereProj, environment.texture, external = false, viewProj, eye, radiusM = 8.0f, sbsEye = sbs, alpha = 0.92f)
+            }
+        }
         Matrix.transposeM(headInv, 0, head, 0)
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
         for (program in arrayOf(quad, quadExternal)) {

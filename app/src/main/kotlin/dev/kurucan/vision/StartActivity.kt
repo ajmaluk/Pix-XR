@@ -664,9 +664,18 @@ class StartActivity : ComponentActivity() {
             addView(bulletLine("Floating overlay · Not requested (not used)"))
         }
 
-        footerContainer.addView(button("Open Bluetooth Settings", false) {
+        val ctrlPreset = AccessibilityAndController.presetFromOrdinal(prefs.controllerPresetOrdinal)
+        bodyContainer.addView(button("Mapping: ${ctrlPreset.label}", false) {
+            prefs.controllerPresetOrdinal = AccessibilityAndController.nextPreset(ctrlPreset).ordinal
+            renderPage()
+        }, params(bottom = 8))
+        bodyContainer.addView(button("Open Bluetooth Settings", false) {
             runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
         }, params(top = 2))
+        bodyContainer.addView(label(ConnectHooks.CURRENT_STATUS_LABEL, 12f, 500, 0.65f).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+        })
         footerActionRow("Back", { goTo(PAGE_BATTERY) }, "Next →", primaryRight = true) { goTo(PAGE_PRIVACY) }
     }
 
@@ -786,6 +795,8 @@ class StartActivity : ComponentActivity() {
         card {
             addView(toggle("Scan room on entry (heavier)", prefs.room) { prefs.room = it })
             addView(divider())
+            addView(toggle("ARCore depth occlusion (if supported)", prefs.depthOcclusion) { prefs.depthOcclusion = it })
+            addView(divider())
             addView(toggle("Smooth translucent hand mesh", prefs.articulatedHand) { prefs.articulatedHand = it })
         }
         footerActionRow("Back", { goTo(PAGE_INPUT) }, "Next →", primaryRight = true) { goTo(PAGE_COMFORT) }
@@ -844,6 +855,10 @@ class StartActivity : ComponentActivity() {
             if (latestSessionLogFile().exists()) exportLogLauncher.launch("pix-session-log.csv")
             else Toast.makeText(this, "No session log yet. Enter VR once first.", Toast.LENGTH_SHORT).show()
         }, params(top = 2))
+        bodyContainer.addView(label("EN + Malayalam commands live in VR Hub → EN/ML (no mic permission).", 12f, 450, 0.68f).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+        })
         footerActionRow("Back", { goTo(PAGE_COMFORT) }, "Next →", primaryRight = true) { goTo(PAGE_READY) }
     }
 
