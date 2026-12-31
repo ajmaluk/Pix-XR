@@ -57,6 +57,9 @@ class Scene(
     private var debugOverlayText = ""
     private val toast = Panel(pitch = -17f, dist = 1.5f)
     private val scan = Panel(pitch = -11f, dist = 1.6f)
+    private val minimap = Panel(yaw = -24f, pitch = -14f, dist = 1.7f)
+    private var minimapVisible = false
+    private var minimapTick = 0L
     /** Small menu that opens above the hand when the palm faces the user. */
     private val wrist = Panel(dist = 1.2f)
     private var wristUntil = 0L
@@ -558,6 +561,9 @@ class Scene(
                 Triple(Glyph.SUMMON, false) {
                     summonWindow(win)
                 },
+                Triple(Glyph.MAP, minimapVisible) {
+                    toggleMinimap()
+                },
             )
             val bSize = 0.105f
             val step = 0.122f
@@ -750,6 +756,71 @@ class Scene(
         toast("Focused: ${next.app.label}")
     }
 
+    fun toggleMinimap() {
+        minimapVisible = !minimapVisible
+        if (minimapVisible) {
+            val yaw = deg(atan2(headNow[8], headNow[10]))
+            minimap.yaw = yaw - 24f
+            minimap.targetYaw = minimap.yaw
+            buildMinimap()
+        }
+        minimap.visible = minimapVisible
+    }
+
+    private fun buildMinimap(): Unit = minimap.rebuild {
+        val r = WindowMinimap.MAP_RADIUS_M
+        val d = r * 2f + 0.14f
+        minimap.add(Element(0f, 0f, d, d + 0.11f, Shaders.GLASS).apply { radius = 0.08f; color = floatArrayOf(0f, 0f, 0f, 0.18f) })
+        label(minimap, "Window map (tap=focus/summon)", 0f, r + 0.055f, 0.028f, 600, 18f).z = 0.005f
+        // Circular radar guide and user position arrow at center.
+        minimap.add(Element(0f, -0.02f, r * 2f, r * 2f, Shaders.SOLID).apply { radius = r; color = floatArrayOf(1f, 1f, 1f, 0.08f); blocks = false; z = 0.002f })
+        minimap.add(Element(0f, -0.02f, 0.036f, 0.036f, Shaders.SOLID).apply { radius = 0.018f; color = floatArrayOf(0.45f, 0.80f, 1f, 0.95f); blocks = false; z = 0.006f })
+        val headYaw = deg(atan2(headNow[8], headNow[10]))
+        val entries = windows.mapIndexed { idx, w ->
+            WindowMinimap.WindowEntry(
+                id = idx.toString(),
+                label = w.app.label,
+                worldX = w.panel.targetPos[0],
+                worldZ = w.panel.targetPos[2],
+                focused = w === focused,
+                hidden = w.hidden,
+                pinned = w.pinned,
+            )
+        }
+        val blips = WindowMinimap.project(eye[0], eye[2], headYaw, entries)
+        blips.forEachIndexed { idx, b ->
+            val win = windows[idx]
+            val bx = b.localX
+            val by = b.localY - 0.02f
+            val dotColor = when {
+                b.entry.hidden -> floatArrayOf(0.65f, 0.65f, 0.72f, 0.75f)
+                b.entry.pinned -> floatArrayOf(1.0f, 0.76f, 0.25f, 0.98f)
+                b.entry.focused -> floatArrayOf(0.35f, 0.90f, 0.56f, 0.98f)
+                else -> floatArrayOf(1f, 1f, 1f, 0.88f)
+            }
+            minimap.add(Element(bx, by, 0.09f, 0.064f, Shaders.SOLID).apply {
+                radius = 0.025f
+                color = dotColor
+                hitPad = 0.025f
+                z = 0.01f
+                onClick = {
+                    if (win.hidden || focused === win) summonWindow(win)
+                    else {
+                        focused = win
+                        setHome(false)
+                        toast("Focused ${win.app.label}. Tap again to summon")
+                    }
+                    buildMinimap()
+                }
+            })
+            label(minimap, win.app.label.take(4), bx, by, 0.024f, 650, 4.5f).z = 0.014f
+        }
+        button(minimap, Glyph.CLOSE, r + 0.01f, r + 0.055f, 0.075f, glass = true) {
+            minimapVisible = false
+            minimap.visible = false
+        }
+    }
+
     private fun openWrist() {
         // Slightly above the fingertips, in the direction of the hand.
         var x = 0f
@@ -773,6 +844,7 @@ class Scene(
                 val target = focused ?: windows.lastOrNull()
                 if (target != null) summonWindow(target)
             })
+            if (windows.isNotEmpty()) add(Triple(Glyph.MAP, "Map") { toggleMinimap() })
             if (windowLifecycle.peekClosed().isNotEmpty() && windows.size < MAX_WINDOWS) {
                 add(Triple(Glyph.ROTATE, "Reopen") { reopenLastClosed() })
             }
@@ -1412,6 +1484,7 @@ class Scene(
 
     private fun panels(): List<Panel> = buildList {
         if (wrist.alpha > 0.01f) add(wrist)
+        if (minimap.alpha > 0.01f) add(minimap)
         if (debugOverlay.alpha > 0.01f) add(debugOverlay)
         if (toast.alpha > 0.01f) add(toast)
         if (status.alpha > 0.01f) add(status)
@@ -1481,6 +1554,11 @@ class Scene(
         if (toast.visible && now > toastUntil) toast.visible = false
         if (scanning) updateScan()
         scan.visible = scanning
+        minimap.visible = minimapVisible && !scanning && windows.isNotEmpty()
+        if (minimap.visible && now - minimapTick > 400L) {
+            minimapTick = now
+            buildMinimap()
+        }
         debugOverlay.visible = prefs.diagnostics && !scanning && debugOverlayText.isNotEmpty()
         home.visible = homeVisible && !scanning
         tabs.visible = home.visible
@@ -1492,7 +1570,7 @@ class Scene(
             if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
             if (now > wristUntil || scanning) wrist.visible = false
         }
-        for (p in listOf(home, tabs, status, debugOverlay, toast, scan, wrist)) p.update(ease, eye)
+        for (p in listOf(home, tabs, status, debugOverlay, minimap, toast, scan, wrist)) p.update(ease, eye)
         for (w in windows) {
             w.panel.visible = !homeVisible && !scanning && !w.hidden && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)
