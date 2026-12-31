@@ -144,10 +144,11 @@ object PixBridge {
         else -> "One-tap pairing over 127.0.0.1."
     }
 
-    /** Computes the first incomplete setup page (0-indexed: 0=P1..8=P9). */
+    /** Computes the first incomplete required setup page (0-indexed: 0=P1..11=P12). */
     fun nextRecommendedPage(report: CapabilityReport): Int = when {
-        !report.cameraPermission -> 1 // P2 Camera
-        !report.bridgeReady -> 2      // P3 Bridge
-        else -> 8                     // P9 Ready
+        !report.cameraPermission -> 1      // P2 Camera
+        !report.notificationsAllowed -> 2  // P3 Notifications
+        !report.bridgeReady -> 3           // P4 Pix Bridge
+        else -> 11                         // P12 Ready
     }
 }

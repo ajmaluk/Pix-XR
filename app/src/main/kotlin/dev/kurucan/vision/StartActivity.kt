@@ -8,13 +8,17 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
 import android.util.Log
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -31,8 +35,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 
 /**
- * Clean 9-page setup wizard (one focused job per screen, zero walls of text, zero Shizuku):
- *   P1 Status · P2 Camera · P3 Pix Bridge · P4 Input · P5 Room · P6 Optics · P7 Accessibility · P8 Diagnostics · P9 Ready
+ * Clean 12-page Permission Centre & Setup Wizard (one job per screen, never asks all at launch):
+ *   P1 Status · P2 Camera · P3 Notifications · P4 Pix Bridge · P5 Battery · P6 Controllers
+ *   P7 Privacy · P8 Input · P9 Optics · P10 Comfort · P11 Diagnostics · P12 Ready
  */
 class StartActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
@@ -56,11 +61,12 @@ class StartActivity : ComponentActivity() {
     private var lastRenderedPhase: PixPairingCoordinator.Phase? = null
 
     private val cameraForWizard = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        prefs.cameraRequested = true
         if (pendingLaunchCamera) {
             pendingLaunchCamera = false
             if (!granted) {
                 prefs.room = false
-                Toast.makeText(this, "Room scan skipped (no camera permission)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Room scan off (camera denied)", Toast.LENGTH_SHORT).show()
             }
             launch(pendingStereo)
             return@registerForActivityResult
@@ -68,19 +74,21 @@ class StartActivity : ComponentActivity() {
         prefs.hands = granted
         if (granted && page == PAGE_CAMERA) {
             Toast.makeText(this, "Camera ready ✓", Toast.LENGTH_SHORT).show()
-            goTo(PAGE_BRIDGE)
+            goTo(PAGE_NOTIFICATIONS)
         } else {
             renderPage()
         }
     }
 
     private val cameraForHands = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        prefs.cameraRequested = true
         prefs.hands = granted
         if (!granted) Toast.makeText(this, "Hand tracking needs camera access", Toast.LENGTH_SHORT).show()
         renderPage()
     }
 
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        prefs.notifRequested = true
         when {
             pendingAutoPairLaunch -> {
                 pendingAutoPairLaunch = false
@@ -89,6 +97,10 @@ class StartActivity : ComponentActivity() {
             pendingPairLaunch -> {
                 pendingPairLaunch = false
                 launchPairingSettings(showHintIfNoNotif = !granted)
+            }
+            granted && page == PAGE_NOTIFICATIONS -> {
+                Toast.makeText(this, "Notifications ready ✓", Toast.LENGTH_SHORT).show()
+                goTo(PAGE_BRIDGE)
             }
             else -> renderPage()
         }
@@ -112,26 +124,24 @@ class StartActivity : ComponentActivity() {
 
     private val bridgeSessionListener: () -> Unit = {
         runOnUiThread {
-            if (page == PAGE_STATUS || page == PAGE_BRIDGE || page == PAGE_READY) renderPage()
+            if (page == PAGE_STATUS || page == PAGE_BRIDGE || page == PAGE_PRIVACY || page == PAGE_READY) renderPage()
         }
     }
 
     private val coordinatorListener: (PixPairingCoordinator.Status) -> Unit = { st ->
         runOnUiThread {
-            if (st.phase == PixPairingCoordinator.Phase.FAILED) {
-                lastAutoSubmitCode = ""
-            }
+            if (st.phase == PixPairingCoordinator.Phase.FAILED) lastAutoSubmitCode = ""
             if (PixPairingCoordinator.consumeJustConnected()) {
                 lastAutoSubmitCode = ""
                 Toast.makeText(this, "Pix Bridge ready ✓", Toast.LENGTH_SHORT).show()
                 if (page == PAGE_BRIDGE) {
-                    goTo(PAGE_INPUT)
+                    goTo(PAGE_BATTERY)
                     return@runOnUiThread
                 }
             }
             if (page == PAGE_BRIDGE && st.phase == lastRenderedPhase && bridgeStatusView != null) {
                 updateBridgeStatusInline(st)
-            } else if (page == PAGE_STATUS || page == PAGE_BRIDGE || page == PAGE_READY) {
+            } else if (page == PAGE_STATUS || page == PAGE_BRIDGE || page == PAGE_PRIVACY || page == PAGE_READY) {
                 renderPage()
             }
         }
@@ -139,7 +149,7 @@ class StartActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Log.i("Pix", "StartActivity.onCreate pkg=$packageName sdk=${android.os.Build.VERSION.SDK_INT}")
+        Log.i("Pix", "StartActivity.onCreate pkg=$packageName flavor=${BuildConfig.FLAVOR} sdk=${android.os.Build.VERSION.SDK_INT}")
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         prefs = Prefs(this)
         page = savedInstanceState?.getInt(KEY_PAGE, PAGE_STATUS)?.coerceIn(0, PAGE_READY) ?: PAGE_STATUS
@@ -152,14 +162,14 @@ class StartActivity : ComponentActivity() {
         })
         PixBridgeSession.addListener(bridgeSessionListener)
         PixPairingCoordinator.addListener(coordinatorListener)
-        // Silently auto-reconnect on every launch when previously paired.
+        // Silently auto-reconnect on launch ONLY if already paired (never prompts permissions on launch).
         PixPairingCoordinator.autoReconnectIfPaired(this, userInitiated = false)
         renderPage()
     }
 
     override fun onResume() {
         super.onResume()
-        if (pendingAutoPairAfterEnable && AutoPairHelper.isEnabled(this)) {
+        if (pendingAutoPairAfterEnable && AutoPairHelper.isAvailable && AutoPairHelper.isEnabled(this)) {
             pendingAutoPairAfterEnable = false
             startAutoPairNow()
             return
@@ -190,7 +200,7 @@ class StartActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xFF1F2A40.toInt(), 0xFF3E3B58.toInt(), 0xFF6B535D.toInt()),
+                intArrayOf(0xFF1A253C.toInt(), 0xFF393656.toInt(), 0xFF6B4F5E.toInt()),
             )
             setOnApplyWindowInsetsListener { v, insets ->
                 val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
@@ -199,11 +209,10 @@ class StartActivity : ComponentActivity() {
             }
         }
 
-        // Fixed top header: brand + step label + 9-segment interactive progress bar.
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(label("Pix", 26f, 750), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            addView(label(getString(R.string.app_name), 24f, 750), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             headerStepLabel = label("", 13f, 600, 0.78f).apply {
                 gravity = Gravity.END
                 setPadding(dp(12), 0, 0, 0)
@@ -217,7 +226,6 @@ class StartActivity : ComponentActivity() {
         rootLayout.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         rootLayout.addView(segmentRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // Scrollable single-purpose page body.
         bodyContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(4), 0, dp(12))
@@ -229,7 +237,6 @@ class StartActivity : ComponentActivity() {
         }
         rootLayout.addView(bodyScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
-        // Fixed bottom footer: Back + primary action.
         footerContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(10), 0, 0)
@@ -266,7 +273,7 @@ class StartActivity : ComponentActivity() {
                 setOnClickListener { goTo(i) }
             }
             val lp = LinearLayout.LayoutParams(0, dp(5), 1f).apply {
-                if (i > 0) marginStart = dp(4)
+                if (i > 0) marginStart = dp(3)
             }
             segmentRow.addView(seg, lp)
         }
@@ -285,11 +292,14 @@ class StartActivity : ComponentActivity() {
             when (page) {
                 PAGE_STATUS -> renderStatus(report)
                 PAGE_CAMERA -> renderCamera(report)
+                PAGE_NOTIFICATIONS -> renderNotifications(report)
                 PAGE_BRIDGE -> renderBridge(report)
+                PAGE_BATTERY -> renderBattery()
+                PAGE_CONTROLLERS -> renderControllers()
+                PAGE_PRIVACY -> renderPrivacy(report)
                 PAGE_INPUT -> renderInput()
-                PAGE_ROOM -> renderRoom()
                 PAGE_OPTICS -> renderOptics()
-                PAGE_ACCESSIBILITY -> renderAccessibility()
+                PAGE_COMFORT -> renderComfort()
                 PAGE_DIAGNOSTICS -> renderDiagnostics()
                 PAGE_READY -> renderReady(report)
             }
@@ -304,44 +314,48 @@ class StartActivity : ComponentActivity() {
     // ---------------------------------------------------------------- P1: Status
 
     private fun renderStatus(report: PixBridge.CapabilityReport?) {
-        val allReady = report != null && report.cameraPermission && report.bridgeReady
-        bodyContainer.addView(label(if (allReady) "All set for VR" else "Quick setup", 34f, 750))
+        val allCoreReady = report != null && report.cameraPermission && report.bridgeReady
+        val batOk = isBatteryUnrestricted()
+        val ctrls = connectedControllerNames()
+        bodyContainer.addView(label(if (allCoreReady) "All set for VR" else "Permission centre", 32f, 750))
         bodyContainer.addView(label(
-            if (allReady) "Camera and Pix Bridge are ready." else "One short step per screen. Takes under a minute.",
-            15.5f, 400, 0.78f,
-        ).apply { setPadding(0, dp(6), 0, dp(20)) })
+            if (allCoreReady) "Ready to launch. Tap any item to adjust." else "One permission per screen. Nothing is asked on launch.",
+            15f, 400, 0.78f,
+        ).apply { setPadding(0, dp(6), 0, dp(18)) })
 
         card {
-            addView(statusRow("Camera", if (report?.cameraPermission == true) "Ready" else "Needed", report?.cameraPermission == true) { goTo(PAGE_CAMERA) })
+            addView(statusRow("Camera", if (report?.cameraPermission == true) "Ready" else if (prefs.cameraRequested) "Denied" else "Needed", report?.cameraPermission == true) { goTo(PAGE_CAMERA) })
+            addView(divider())
+            addView(statusRow("Notifications", if (report?.notificationsAllowed == true) "Ready" else if (prefs.notifRequested) "Denied" else "Needed", report?.notificationsAllowed == true) { goTo(PAGE_NOTIFICATIONS) })
             addView(divider())
             val bridgeState = when {
                 report?.bridgeReady == true -> "Ready · UID 2000" to true
                 PixPairingCoordinator.status.phase in BUSY_PHASES -> "Connecting…" to false
-                report?.wirelessDebuggingEnabled == false -> "Wireless Debug off" to false
-                report?.bridgePaired == true -> "Tap to reconnect" to false
+                report?.wirelessDebuggingEnabled == false -> "Debug off" to false
+                report?.bridgePaired == true -> "Reconnect" to false
                 else -> "Pair in 1 tap" to false
             }
             addView(statusRow("Pix Bridge", bridgeState.first, bridgeState.second) { goTo(PAGE_BRIDGE) })
             addView(divider())
-            val wifiOn = report?.wirelessDebuggingEnabled == true
-            val wifiTxt = when (report?.wirelessDebuggingEnabled) { true -> "On"; false -> "Off"; null -> "Check Settings" }
-            addView(statusRow("Wireless Debugging", wifiTxt, wifiOn) { goTo(PAGE_BRIDGE) })
+            addView(statusRow("Battery", if (batOk) "Unrestricted" else "Optimized", batOk) { goTo(PAGE_BATTERY) })
+            addView(divider())
+            addView(statusRow("Controllers", if (ctrls.isNotEmpty()) "${ctrls.size} connected" else "None (optional)", ctrls.isNotEmpty()) { goTo(PAGE_CONTROLLERS) })
         }
 
         if (report != null) {
-            bodyContainer.addView(label("ARCore: ${prettyArStatus(report.arCoreStatus)} · Loopback-only bridge (127.0.0.1)", 12.5f, 500, 0.65f).apply {
+            bodyContainer.addView(label("ARCore: ${prettyArStatus(report.arCoreStatus)} · Loopback-only 127.0.0.1 · Zero Shizuku", 12.5f, 500, 0.68f).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, dp(4), 0, 0)
             })
         }
 
-        if (allReady) {
+        if (allCoreReady) {
             footerContainer.addView(button("Start VR", true) { enter(true) }, params())
-            footerContainer.addView(ghostButton("Review setup steps") { goTo(PAGE_CAMERA) }, params(top = 8))
+            footerActionRow("Permissions", { goTo(PAGE_CAMERA) }, "Try without headset") { enter(false) }
         } else {
             val target = if (report != null) PixBridge.nextRecommendedPage(report) else PAGE_CAMERA
             footerContainer.addView(button("Continue setup →", true) { goTo(target) }, params())
-            footerContainer.addView(ghostButton("Try without a headset") { enter(false) }, params(top = 8))
+            footerContainer.addView(ghostButton("Try without a headset") { enter(false) }, params(top = 6))
         }
     }
 
@@ -349,34 +363,80 @@ class StartActivity : ComponentActivity() {
 
     private fun renderCamera(report: PixBridge.CapabilityReport?) {
         val granted = report?.cameraPermission == true
+        val denied = !granted && prefs.cameraRequested
         bodyContainer.addView(heroBadge(if (granted) "✓" else "CAM", granted))
-        bodyContainer.addView(label(if (granted) "Camera is ready" else "Allow camera", 30f, 750).apply { gravity = Gravity.CENTER })
+        bodyContainer.addView(label(if (granted) "Camera is ready" else if (denied) "Camera denied" else "Allow camera", 29f, 750).apply { gravity = Gravity.CENTER })
         bodyContainer.addView(label(
-            "Powers hand tracking and room scanning.\nImages stay strictly on this phone.",
-            15.5f, 400, 0.8f,
+            if (denied) "VR still works with button/gaze. Enable Camera in Settings for hand tracking and room scan."
+            else "Powers hand tracking and room scanning. Frames stay strictly on this phone.",
+            15f, 400, 0.8f,
         ).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, dp(22))
+            setPadding(0, dp(10), 0, dp(20))
         })
 
         card {
             addView(bulletLine("Hand tracking without controllers"))
-            addView(bulletLine("Anchor windows onto your room walls"))
+            addView(bulletLine("Anchor windows onto room walls"))
             addView(bulletLine("Never recorded or uploaded"))
         }
 
-        if (granted) {
-            footerActionRow("Back", { goTo(PAGE_STATUS) }, "Next →", primaryRight = true) { goTo(PAGE_BRIDGE) }
-        } else {
-            footerContainer.addView(button("Allow Camera", true) {
-                pendingLaunchCamera = false
-                cameraForWizard.launch(Manifest.permission.CAMERA)
-            }, params())
-            footerActionRow("Back", { goTo(PAGE_STATUS) }, "Skip for now") { goTo(PAGE_BRIDGE) }
+        when {
+            granted -> footerActionRow("Back", { goTo(PAGE_STATUS) }, "Next →", primaryRight = true) { goTo(PAGE_NOTIFICATIONS) }
+            denied -> {
+                footerContainer.addView(button("Open App Settings", true) { openAppSettings() }, params())
+                footerActionRow("Back", { goTo(PAGE_STATUS) }, "Skip (degraded)") { goTo(PAGE_NOTIFICATIONS) }
+            }
+            else -> {
+                footerContainer.addView(button("Allow Camera", true) {
+                    pendingLaunchCamera = false
+                    cameraForWizard.launch(Manifest.permission.CAMERA)
+                }, params())
+                footerActionRow("Back", { goTo(PAGE_STATUS) }, "Skip for now") { goTo(PAGE_NOTIFICATIONS) }
+            }
         }
     }
 
-    // ---------------------------------------------------------------- P3: Pix Bridge (Max-Auto)
+    // ---------------------------------------------------------------- P3: Notifications
+
+    private fun renderNotifications(report: PixBridge.CapabilityReport?) {
+        val granted = report?.notificationsAllowed == true
+        val denied = !granted && prefs.notifRequested
+        bodyContainer.addView(heroBadge(if (granted) "✓" else "MSG", granted))
+        bodyContainer.addView(label(if (granted) "Notifications ready" else if (denied) "Notifications denied" else "Allow notifications", 29f, 750).apply { gravity = Gravity.CENTER })
+        bodyContainer.addView(label(
+            if (denied) "Pairing still works using split-screen code entry. Enable in Settings for the shade reply box."
+            else "Shows the 6-digit pairing reply box while Android Wireless Debugging is open.",
+            15f, 400, 0.8f,
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(20))
+        })
+
+        card {
+            addView(bulletLine("Type your 6-digit code without leaving Settings"))
+            addView(bulletLine("Shows live pairing progress & Ready tap-back"))
+            addView(bulletLine("Zero spam, ads, or marketing alerts"))
+        }
+
+        when {
+            granted -> footerActionRow("Back", { goTo(PAGE_CAMERA) }, "Next →", primaryRight = true) { goTo(PAGE_BRIDGE) }
+            denied -> {
+                footerContainer.addView(button("Open App Settings", true) { openAppSettings() }, params())
+                footerActionRow("Back", { goTo(PAGE_CAMERA) }, "Skip (split-screen)") { goTo(PAGE_BRIDGE) }
+            }
+            else -> {
+                footerContainer.addView(button("Allow Notifications", true) {
+                    pendingPairLaunch = false
+                    pendingAutoPairLaunch = false
+                    notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }, params())
+                footerActionRow("Back", { goTo(PAGE_CAMERA) }, "Skip for now") { goTo(PAGE_BRIDGE) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- P4: Pix Bridge
 
     private fun renderBridge(report: PixBridge.CapabilityReport?) {
         val st = PixPairingCoordinator.status
@@ -385,23 +445,22 @@ class StartActivity : ComponentActivity() {
         val wifiOff = report?.wirelessDebuggingEnabled == false && !connected
         val paired = report?.bridgePaired == true
 
-        bodyContainer.addView(label("Pix Bridge", 30f, 750))
+        bodyContainer.addView(label("Pix Bridge", 29f, 750))
         bodyContainer.addView(label(
             "Runs inside Pix on 127.0.0.1 as restricted shell UID 2000.",
-            14.5f, 400, 0.76f,
-        ).apply { setPadding(0, dp(4), 0, dp(16)) })
+            14f, 400, 0.76f,
+        ).apply { setPadding(0, dp(4), 0, dp(14)) })
 
         card {
             val row = LinearLayout(this@StartActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val dotColor = bridgeColor(connected, wifiOff, st.phase)
             bridgeDotView = View(this@StartActivity).apply {
-                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(dotColor) }
+                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(bridgeColor(connected, wifiOff, st.phase)) }
             }
             row.addView(bridgeDotView, LinearLayout.LayoutParams(dp(12), dp(12)))
-            bridgeStatusView = label(bridgeHeadline(connected, wifiOff, paired, st), 18f, 700).apply {
+            bridgeStatusView = label(bridgeHeadline(connected, wifiOff, paired, st), 17.5f, 700).apply {
                 setPadding(dp(10), 0, 0, 0)
             }
             row.addView(bridgeStatusView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -428,8 +487,8 @@ class StartActivity : ComponentActivity() {
                             renderPage()
                         }
                     }
-                }, params(top = 6))
-                footerActionRow("Back", { goTo(PAGE_CAMERA) }, "Next →", primaryRight = true) { goTo(PAGE_INPUT) }
+                }, params(top = 4))
+                footerActionRow("Back", { goTo(PAGE_NOTIFICATIONS) }, "Next →", primaryRight = true) { goTo(PAGE_BATTERY) }
             }
 
             st.phase in BUSY_PHASES -> {
@@ -453,7 +512,7 @@ class StartActivity : ComponentActivity() {
                 footerContainer.addView(button("Open Wireless Debugging", true) {
                     openWirelessDebugging()
                 }, params())
-                footerActionRow("Back", { goTo(PAGE_CAMERA) }, "Skip") { goTo(PAGE_INPUT) }
+                footerActionRow("Back", { goTo(PAGE_NOTIFICATIONS) }, "Skip") { goTo(PAGE_BATTERY) }
             }
 
             paired -> {
@@ -467,8 +526,8 @@ class StartActivity : ComponentActivity() {
                 }, params())
                 bodyContainer.addView(ghostButton("Pair again / reset keys") {
                     PixPairingCoordinator.revokeAndReset(this) { runOnUiThread(::renderPage) }
-                }, params(top = 6))
-                footerActionRow("Back", { goTo(PAGE_CAMERA) }, "Skip") { goTo(PAGE_INPUT) }
+                }, params(top = 4))
+                footerActionRow("Back", { goTo(PAGE_NOTIFICATIONS) }, "Skip") { goTo(PAGE_BATTERY) }
             }
 
             else -> {
@@ -479,7 +538,7 @@ class StartActivity : ComponentActivity() {
                     addView(stepChip("3", if (a11yEnabled) "Auto-Pair reads dialog & connects" else "Enter 6 digits in the Pix notification"))
                 }
 
-                // Optional consented Accessibility Auto-Pair (present ONLY in autopair flavor).
+                // Optional consented Accessibility Auto-Pair (compiled ONLY into autopair flavor).
                 if (AutoPairHelper.isAvailable) {
                     bodyContainer.addView(
                         button(
@@ -488,16 +547,19 @@ class StartActivity : ComponentActivity() {
                         ) {
                             if (a11yEnabled) startAutoPairNow() else showAutoPairConsentDialog()
                         },
-                        params(bottom = 10),
+                        params(bottom = 8),
+                    )
+                    bodyContainer.addView(
+                        label("Tip: If One UI shows 'Restricted settings', open App info → ⋮ → Allow restricted settings. If Play Protect blocks install, use standard Pix.apk.", 12f, 400, 0.72f)
+                            .apply { setPadding(dp(4), 0, dp(4), dp(8)) },
                     )
                 }
 
-                // Split-screen / direct 6-digit code entry (NO port field; auto-submits on 6th digit).
                 val clipCode = readClipboardSixDigitCode()
                 if (clipCode != null) {
                     bodyContainer.addView(button("Use copied code: ${clipCode.chunked(3).joinToString(" ")}", false) {
                         PixPairingCoordinator.submitPairingCode(this, clipCode)
-                    }, params(bottom = 10))
+                    }, params(bottom = 8))
                 }
                 val codeBox = EditText(this).apply {
                     hint = "Or enter 6-digit code here"
@@ -535,13 +597,273 @@ class StartActivity : ComponentActivity() {
                     params(),
                 )
                 if (st.phase == PixPairingCoordinator.Phase.AWAITING_CODE) {
-                    footerActionRow("Cancel", { PixPairingCoordinator.cancelPairing(this); renderPage() }, "Skip") { goTo(PAGE_INPUT) }
+                    footerActionRow("Cancel", { PixPairingCoordinator.cancelPairing(this); renderPage() }, "Skip") { goTo(PAGE_BATTERY) }
                 } else {
-                    footerActionRow("Back", { goTo(PAGE_CAMERA) }, "Skip") { goTo(PAGE_INPUT) }
+                    footerActionRow("Back", { goTo(PAGE_NOTIFICATIONS) }, "Skip") { goTo(PAGE_BATTERY) }
                 }
             }
         }
     }
+
+    // ---------------------------------------------------------------- P5: Battery
+
+    private fun renderBattery() {
+        val unrestricted = isBatteryUnrestricted()
+        bodyContainer.addView(heroBadge(if (unrestricted) "✓" else "BAT", unrestricted))
+        bodyContainer.addView(label(if (unrestricted) "Battery unrestricted" else "Keep Pix running", 29f, 750).apply { gravity = Gravity.CENTER })
+        bodyContainer.addView(label(
+            "Optional. Prevents One UI from pausing Pix Bridge or closing VR windows mid-session.",
+            15f, 400, 0.8f,
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(20))
+        })
+
+        card {
+            addView(bulletLine("In Settings, pick Pix → Battery → Unrestricted"))
+            addView(bulletLine("Requires zero extra Android permissions"))
+            addView(bulletLine("Thermal guard still pauses camera at 43°C / exits at 47°C"))
+        }
+
+        if (unrestricted) {
+            footerActionRow("Back", { goTo(PAGE_BRIDGE) }, "Next →", primaryRight = true) { goTo(PAGE_CONTROLLERS) }
+        } else {
+            footerContainer.addView(button("Open Battery Settings", true) {
+                runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                    .onFailure { openAppSettings() }
+            }, params())
+            footerActionRow("Back", { goTo(PAGE_BRIDGE) }, "Skip") { goTo(PAGE_CONTROLLERS) }
+        }
+    }
+
+    // ---------------------------------------------------------------- P6: Controllers & Future
+
+    private fun renderControllers() {
+        val controllers = connectedControllerNames()
+        bodyContainer.addView(label("Controllers & future", 28f, 750))
+        bodyContainer.addView(label(
+            "Gamepads and keyboards work via standard input — zero Bluetooth permission needed.",
+            14.5f, 400, 0.78f,
+        ).apply { setPadding(0, dp(4), 0, dp(16)) })
+
+        card {
+            addView(statusRow(
+                "Bluetooth controller",
+                if (controllers.isNotEmpty()) controllers.first().take(18) else "None connected",
+                controllers.isNotEmpty(),
+            ) {
+                runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+            })
+            addView(divider())
+            addView(label("Additional permissions (not requested):", 13f, 600, 0.72f).apply { setPadding(0, dp(8), 0, dp(4)) })
+            addView(bulletLine("Microphone · Not requested (future voice feature)"))
+            addView(bulletLine("Nearby devices · Not requested (future casting)"))
+            addView(bulletLine("Floating overlay · Not requested (not used)"))
+        }
+
+        footerContainer.addView(button("Open Bluetooth Settings", false) {
+            runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+        }, params(top = 2))
+        footerActionRow("Back", { goTo(PAGE_BATTERY) }, "Next →", primaryRight = true) { goTo(PAGE_PRIVACY) }
+    }
+
+    // ---------------------------------------------------------------- P7: Privacy & Revoke
+
+    private fun renderPrivacy(report: PixBridge.CapabilityReport?) {
+        val hasKeys = report?.keystoreIdentityPresent == true || Prefs(this).bridgePaired
+        val hasLog = latestSessionLogFile().exists()
+        bodyContainer.addView(label("Privacy & revoke", 29f, 750))
+        bodyContainer.addView(label(
+            "Zero cloud, zero analytics, zero Shizuku, zero storage or phone permissions.",
+            14.5f, 400, 0.78f,
+        ).apply { setPadding(0, dp(4), 0, dp(16)) })
+
+        card {
+            addView(statusRow("Camera", if (report?.cameraPermission == true) "Granted" else "Off", report?.cameraPermission == true) { openAppSettings() })
+            addView(divider())
+            addView(statusRow("Notifications", if (report?.notificationsAllowed == true) "Granted" else "Off", report?.notificationsAllowed == true) { openAppSettings() })
+            addView(divider())
+            addView(statusRow("INTERNET", "127.0.0.1 only", true) {})
+        }
+
+        bodyContainer.addView(button("Open App Settings (revoke any)", false) { openAppSettings() }, params(bottom = 8))
+        if (hasKeys) {
+            bodyContainer.addView(button("Reset Pix Bridge & wipe keys", false) {
+                PixPairingCoordinator.revokeAndReset(this) {
+                    runOnUiThread {
+                        Toast.makeText(this, "Bridge keys wiped", Toast.LENGTH_SHORT).show()
+                        renderPage()
+                    }
+                }
+            }, params(bottom = 8))
+        }
+        if (hasLog) {
+            bodyContainer.addView(button("Delete saved session log", false) {
+                runCatching { latestSessionLogFile().delete() }
+                Toast.makeText(this, "Session log deleted", Toast.LENGTH_SHORT).show()
+                renderPage()
+            }, params(bottom = 8))
+        }
+        footerActionRow("Back", { goTo(PAGE_CONTROLLERS) }, "Next →", primaryRight = true) { goTo(PAGE_INPUT) }
+    }
+
+    // ---------------------------------------------------------------- P8: Input & Controls
+
+    private fun renderInput() {
+        maybeAddDisableAccessibilityReminder()
+        bodyContainer.addView(label("Input & controls", 29f, 750))
+        bodyContainer.addView(label("Volume-up, BT controller, mouse, and headset button always work.", 14.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(14)) })
+
+        card {
+            addView(toggle("Gaze to select", prefs.dwell) { prefs.dwell = it })
+            addView(divider())
+            addView(toggle("Hand tracking (rear camera)", prefs.hands) { checked ->
+                if (checked && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    cameraForHands.launch(Manifest.permission.CAMERA)
+                } else {
+                    prefs.hands = checked
+                }
+            })
+            addView(divider())
+            addView(toggle("Pointer follows hand", prefs.handPointer) { prefs.handPointer = it })
+            addView(divider())
+            addView(toggle("Wrist menu (palm toward you)", prefs.wristMenu) { prefs.wristMenu = it })
+        }
+
+        card {
+            addView(label("In-VR controls wired:", 13.5f, 650, 0.85f).apply { setPadding(0, 0, 0, dp(4)) })
+            addView(bulletLine("Dock, Window Bar (Close / Grab / More), Minimap"))
+            addView(bulletLine("Axis lock, Angle snap, Tilt lock, Summon"))
+            addView(bulletLine("EN + Malayalam virtual keyboard, pinch/ray/tap"))
+        }
+        footerActionRow("Back", { goTo(PAGE_PRIVACY) }, "Next →", primaryRight = true) { goTo(PAGE_OPTICS) }
+    }
+
+    // ---------------------------------------------------------------- P9: Room & Optics
+
+    private fun renderOptics() {
+        bodyContainer.addView(label("Room & optics", 29f, 750))
+        bodyContainer.addView(label("Thermal guard always overrides profile (43°C pauses camera, 47°C exits).", 13.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(14)) })
+
+        val current = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
+        card {
+            addView(label("Performance profile", 15f, 650, 0.9f).apply { setPadding(0, 0, 0, dp(10)) })
+            val presets = PerformanceProfile.Preset.entries
+            val topRow = presets.filter { it.label.length <= 8 }
+            val wideRow = presets.filter { it.label.length > 8 }
+            val rows = listOfNotNull(topRow.takeIf { it.isNotEmpty() }, wideRow.takeIf { it.isNotEmpty() })
+            for ((rIdx, group) in rows.withIndex()) {
+                val row = LinearLayout(this@StartActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    if (rIdx > 0) setPadding(0, dp(8), 0, 0)
+                }
+                for ((idx, preset) in group.withIndex()) {
+                    val selected = preset == current
+                    val chip = label(preset.label, 13.5f, 650).apply {
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        setPadding(dp(8), dp(12), dp(8), dp(12))
+                        if (selected) setTextColor(0xFF1C2433.toInt())
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(18).toFloat()
+                            setColor(if (selected) Color.WHITE else 0x26FFFFFF)
+                        }
+                        isClickable = true
+                        setOnClickListener {
+                            prefs.perfProfileOrdinal = preset.ordinal
+                            renderPage()
+                        }
+                    }
+                    row.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx > 0) marginStart = dp(8) })
+                }
+                addView(row)
+            }
+        }
+
+        card {
+            addView(toggle("Scan room on entry", prefs.room) { prefs.room = it })
+            addView(divider())
+            addView(toggle("Per-eye calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it })
+            addView(divider())
+            addView(toggle("21-point hand skeleton", prefs.articulatedHand) { prefs.articulatedHand = it })
+            addView(divider())
+            addView(toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it })
+        }
+        footerActionRow("Back", { goTo(PAGE_INPUT) }, "Next →", primaryRight = true) { goTo(PAGE_COMFORT) }
+    }
+
+    // ---------------------------------------------------------------- P10: Accessibility & Comfort
+
+    private fun renderComfort() {
+        bodyContainer.addView(label("Accessibility & comfort", 28f, 750))
+        bodyContainer.addView(label("Seated mode is on by default. Hold Volume Down 1.5s for emergency exit.", 14f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(16)) })
+
+        card {
+            addView(toggle("Seated mode (default)", prefs.seatedMode) { prefs.seatedMode = it })
+            addView(divider())
+            addView(toggle("High contrast panels", prefs.highContrast) { prefs.highContrast = it })
+            addView(divider())
+            addView(toggle("Left-handed layout", prefs.leftHanded) { prefs.leftHanded = it })
+            addView(divider())
+            addView(toggle("Reduced motion", prefs.reducedMotion) { prefs.reducedMotion = it })
+        }
+        bodyContainer.addView(button("Text size: ${prefs.textScalePct}%", false) {
+            prefs.textScalePct = AccessibilityAndController.nextTextScalePct(prefs.textScalePct)
+            renderPage()
+        }, params(top = 2))
+        footerActionRow("Back", { goTo(PAGE_OPTICS) }, "Next →", primaryRight = true) { goTo(PAGE_DIAGNOSTICS) }
+    }
+
+    // ---------------------------------------------------------------- P11: Diagnostics & Demo
+
+    private fun renderDiagnostics() {
+        bodyContainer.addView(label("Diagnostics & demo", 28f, 750))
+        bodyContainer.addView(label("Optional FPS, thermal, tracking, screenshot, and 1080p demo tools.", 14.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(16)) })
+
+        card {
+            addView(toggle("Diagnostics overlay", prefs.diagnostics) { prefs.diagnostics = it })
+            addView(divider())
+            addView(toggle("Record 1080p demo video", prefs.demo) { prefs.demo = it })
+        }
+        bodyContainer.addView(button("Export last session log", false) {
+            if (latestSessionLogFile().exists()) exportLogLauncher.launch("pix-session-log.csv")
+            else Toast.makeText(this, "No session log yet. Enter VR once first.", Toast.LENGTH_SHORT).show()
+        }, params(top = 2))
+        footerActionRow("Back", { goTo(PAGE_COMFORT) }, "Next →", primaryRight = true) { goTo(PAGE_READY) }
+    }
+
+    // ---------------------------------------------------------------- P12: Ready
+
+    private fun renderReady(report: PixBridge.CapabilityReport?) {
+        val bridgeOk = report?.bridgeReady == true
+        val camOk = report?.cameraPermission == true
+        val batOk = isBatteryUnrestricted()
+        maybeAddDisableAccessibilityReminder()
+        bodyContainer.addView(heroBadge(if (bridgeOk && camOk) "✓" else "VR", bridgeOk && camOk))
+        bodyContainer.addView(label("Ready to enter Pix", 30f, 750).apply { gravity = Gravity.CENTER })
+        bodyContainer.addView(label("Place your phone inside your headset when ready.", 14.5f, 400, 0.78f).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(16))
+        })
+
+        card {
+            addView(statusRow("Camera", if (camOk) "Ready" else "Skipped", camOk) { goTo(PAGE_CAMERA) })
+            addView(divider())
+            addView(statusRow("Notifications", if (report?.notificationsAllowed == true) "Ready" else "Off", report?.notificationsAllowed == true) { goTo(PAGE_NOTIFICATIONS) })
+            addView(divider())
+            addView(statusRow("Pix Bridge", if (bridgeOk) "Ready · UID 2000" else "Off", bridgeOk) { goTo(PAGE_BRIDGE) })
+            addView(divider())
+            addView(statusRow("Battery", if (batOk) "Unrestricted" else "Optimized", batOk) { goTo(PAGE_BATTERY) })
+            addView(divider())
+            val preset = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
+            addView(statusRow("Profile", preset.label, true) { goTo(PAGE_OPTICS) })
+        }
+
+        footerContainer.addView(button("Start VR", true) { enter(true) }, params())
+        footerActionRow("Back", { goTo(PAGE_DIAGNOSTICS) }, "Try without headset") { enter(false) }
+    }
+
+    // ---------------------------------------------------------------- Bridge Helpers
 
     private fun updateBridgeStatusInline(st: PixPairingCoordinator.Status) {
         val report = runCatching { PixBridge.probe(this) }.getOrNull()
@@ -564,12 +886,7 @@ class StartActivity : ComponentActivity() {
         else -> 0xFFFFFFFF.toInt()
     }
 
-    private fun bridgeHeadline(
-        connected: Boolean,
-        wifiOff: Boolean,
-        paired: Boolean,
-        st: PixPairingCoordinator.Status,
-    ): String = when {
+    private fun bridgeHeadline(connected: Boolean, wifiOff: Boolean, paired: Boolean, st: PixPairingCoordinator.Status): String = when {
         connected -> "Ready · Shell UID 2000"
         st.phase == PixPairingCoordinator.Phase.PAIRING -> "Pairing securely…"
         st.phase == PixPairingCoordinator.Phase.CONNECTING -> "Connecting…"
@@ -583,12 +900,7 @@ class StartActivity : ComponentActivity() {
         else -> "Not paired yet"
     }
 
-    private fun bridgeSubtitle(
-        connected: Boolean,
-        wifiOff: Boolean,
-        paired: Boolean,
-        st: PixPairingCoordinator.Status,
-    ): String = when {
+    private fun bridgeSubtitle(connected: Boolean, wifiOff: Boolean, paired: Boolean, st: PixPairingCoordinator.Status): String = when {
         connected -> if (st.phase == PixPairingCoordinator.Phase.READY) {
             "Restricted to Pix virtual displays only. Verified live."
         } else {
@@ -628,22 +940,21 @@ class StartActivity : ComponentActivity() {
             "• Never stores, logs, or uploads the 6-digit code\n" +
             "• Disables itself automatically right after pairing\n" +
             "• Notification entry stays ready if One UI blocks it\n\n" +
-            "Enable 'Pix Auto-Pair Helper (Optional)' in Accessibility Settings?"
+            "One UI sideload note: if greyed out, tap App info → ⋮ → Allow restricted settings.\n" +
+            "Play Protect note: use standard Pix.apk if sideloaded Accessibility is blocked.\n\n" +
+            "Enable 'Pix Auto-Pair Helper (Optional)'?"
         android.app.AlertDialog.Builder(this)
             .setTitle("Enable Auto-Pair?")
             .setMessage(message)
             .setPositiveButton("I agree · Enable") { _, _ ->
                 pendingAutoPairAfterEnable = true
-                runCatching {
-                    startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }.onFailure {
-                    pendingAutoPairAfterEnable = false
-                    Toast.makeText(this, "Could not open Accessibility Settings", Toast.LENGTH_SHORT).show()
-                }
+                runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                    .onFailure {
+                        pendingAutoPairAfterEnable = false
+                        Toast.makeText(this, "Could not open Accessibility Settings", Toast.LENGTH_SHORT).show()
+                    }
             }
-            .setNegativeButton("Use notification") { _, _ ->
-                startOneTapPairing()
-            }
+            .setNegativeButton("Use notification") { _, _ -> startOneTapPairing() }
             .show()
     }
 
@@ -655,7 +966,7 @@ class StartActivity : ComponentActivity() {
                 setPadding(0, dp(4), 0, dp(10))
             })
             addView(button("Open Accessibility Settings", false) {
-                runCatching { startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             })
         }
     }
@@ -681,179 +992,34 @@ class StartActivity : ComponentActivity() {
 
     private fun openWirelessDebugging() {
         runCatching { startActivity(PixBridge.wirelessDebuggingIntent(this)) }
-            .onFailure {
-                Toast.makeText(this, "Open Settings → Developer options → Wireless debugging", Toast.LENGTH_LONG).show()
-            }
+            .onFailure { Toast.makeText(this, "Open Settings → Developer options → Wireless debugging", Toast.LENGTH_LONG).show() }
     }
+
+    private fun openAppSettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }.onFailure {
+            Toast.makeText(this, "Could not open App Settings", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun isBatteryUnrestricted(): Boolean = runCatching {
+        getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+    }.getOrDefault(false)
+
+    private fun connectedControllerNames(): List<String> = runCatching {
+        InputDevice.getDeviceIds().toList().mapNotNull { id ->
+            val dev = InputDevice.getDevice(id) ?: return@mapNotNull null
+            val isPad = dev.supportsSource(InputDevice.SOURCE_GAMEPAD) || dev.supportsSource(InputDevice.SOURCE_JOYSTICK)
+            if (isPad && !dev.isVirtual) dev.name else null
+        }
+    }.getOrDefault(emptyList())
 
     private fun readClipboardSixDigitCode(): String? = runCatching {
         val cm = getSystemService(ClipboardManager::class.java) ?: return null
         val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
         PixBridge.extractExactSixDigits(text)
     }.getOrNull()
-
-    // ---------------------------------------------------------------- P4: Input
-
-    private fun renderInput() {
-        maybeAddDisableAccessibilityReminder()
-        bodyContainer.addView(label("How you select", 30f, 750))
-        bodyContainer.addView(label("Volume-up, BT controller, mouse, and headset button always work.", 14.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(18)) })
-
-        card {
-            addView(toggle("Gaze to select", prefs.dwell) { prefs.dwell = it })
-            addView(divider())
-            addView(toggle("Hand tracking (rear camera)", prefs.hands) { checked ->
-                if (checked && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                    cameraForHands.launch(Manifest.permission.CAMERA)
-                } else {
-                    prefs.hands = checked
-                }
-            })
-        }
-        footerActionRow("Back", { goTo(PAGE_BRIDGE) }, "Next →", primaryRight = true) { goTo(PAGE_ROOM) }
-    }
-
-    // ---------------------------------------------------------------- P5: Room
-
-    private fun renderRoom() {
-        bodyContainer.addView(label("Room scanning", 30f, 750))
-        bodyContainer.addView(label("Pin windows to real walls. Camera images never leave this phone.", 14.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(18)) })
-
-        card {
-            addView(toggle("Scan the room on entry", prefs.room) { prefs.room = it })
-        }
-        footerActionRow("Back", { goTo(PAGE_INPUT) }, "Next →", primaryRight = true) { goTo(PAGE_OPTICS) }
-    }
-
-    // ---------------------------------------------------------------- P6: Optics & Performance
-
-    private fun renderOptics() {
-        bodyContainer.addView(label("Optics & performance", 30f, 750))
-        bodyContainer.addView(label("Thermal guard always overrides profile (43°C pauses camera, 47°C exits).", 14f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(16)) })
-
-        val current = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
-        card {
-            addView(label("Performance profile", 15f, 650, 0.9f).apply { setPadding(0, 0, 0, dp(10)) })
-            val presets = PerformanceProfile.Preset.entries
-            val topRow = presets.filter { it.label.length <= 8 }
-            val wideRow = presets.filter { it.label.length > 8 }
-            val rows = listOfNotNull(
-                topRow.takeIf { it.isNotEmpty() },
-                wideRow.takeIf { it.isNotEmpty() },
-            )
-            for ((rIdx, group) in rows.withIndex()) {
-                val row = LinearLayout(this@StartActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    if (rIdx > 0) setPadding(0, dp(8), 0, 0)
-                }
-                for ((idx, preset) in group.withIndex()) {
-                    val selected = preset == current
-                    val chip = label(preset.label, 13.5f, 650).apply {
-                        gravity = Gravity.CENTER
-                        maxLines = 1
-                        setPadding(dp(8), dp(12), dp(8), dp(12))
-                        if (selected) setTextColor(0xFF1C2433.toInt())
-                        background = GradientDrawable().apply {
-                            cornerRadius = dp(18).toFloat()
-                            setColor(if (selected) Color.WHITE else 0x26FFFFFF)
-                        }
-                        isClickable = true
-                        setOnClickListener {
-                            prefs.perfProfileOrdinal = preset.ordinal
-                            renderPage()
-                        }
-                    }
-                    row.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (idx > 0) marginStart = dp(8) })
-                }
-                addView(row)
-            }
-        }
-
-        card {
-            addView(toggle("Per-eye calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it })
-            addView(divider())
-            addView(toggle("21-point hand skeleton", prefs.articulatedHand) { prefs.articulatedHand = it })
-            addView(divider())
-            addView(toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it })
-        }
-        footerActionRow("Back", { goTo(PAGE_ROOM) }, "Next →", primaryRight = true) { goTo(PAGE_ACCESSIBILITY) }
-    }
-
-    // ---------------------------------------------------------------- P7: Accessibility
-
-    private fun renderAccessibility() {
-        bodyContainer.addView(label("Accessibility", 30f, 750))
-        bodyContainer.addView(label("Seated mode is on by default. Hold Volume Down 1.5s for emergency exit.", 14f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(16)) })
-
-        card {
-            addView(toggle("Seated mode (default)", prefs.seatedMode) { prefs.seatedMode = it })
-            addView(divider())
-            addView(toggle("High contrast panels", prefs.highContrast) { prefs.highContrast = it })
-            addView(divider())
-            addView(toggle("Left-handed layout", prefs.leftHanded) { prefs.leftHanded = it })
-            addView(divider())
-            addView(toggle("Reduced motion", prefs.reducedMotion) { prefs.reducedMotion = it })
-        }
-        bodyContainer.addView(button("Text size: ${prefs.textScalePct}%", false) {
-            prefs.textScalePct = AccessibilityAndController.nextTextScalePct(prefs.textScalePct)
-            renderPage()
-        }, params(top = 2))
-        footerActionRow("Back", { goTo(PAGE_OPTICS) }, "Next →", primaryRight = true) { goTo(PAGE_DIAGNOSTICS) }
-    }
-
-    // ---------------------------------------------------------------- P8: Diagnostics & Demo
-
-    private fun renderDiagnostics() {
-        bodyContainer.addView(label("Diagnostics & demo", 30f, 750))
-        bodyContainer.addView(label("Optional tools for testing performance and sharing clips.", 14.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(16)) })
-
-        card {
-            addView(toggle("Diagnostics overlay", prefs.diagnostics) { prefs.diagnostics = it })
-            addView(divider())
-            addView(toggle("Record 1080p demo video", prefs.demo) { prefs.demo = it })
-        }
-        bodyContainer.addView(button("Export last session log", false) {
-            if (latestSessionLogFile().exists()) exportLogLauncher.launch("pix-session-log.csv")
-            else Toast.makeText(this, "No session log yet. Enter VR once first.", Toast.LENGTH_SHORT).show()
-        }, params(top = 2))
-        footerActionRow("Back", { goTo(PAGE_ACCESSIBILITY) }, "Next →", primaryRight = true) { goTo(PAGE_READY) }
-    }
-
-    // ---------------------------------------------------------------- P9: Ready
-
-    private fun renderReady(report: PixBridge.CapabilityReport?) {
-        val bridgeOk = report?.bridgeReady == true
-        val camOk = report?.cameraPermission == true
-        maybeAddDisableAccessibilityReminder()
-        bodyContainer.addView(heroBadge(if (bridgeOk && camOk) "✓" else "VR", bridgeOk && camOk))
-        bodyContainer.addView(label("Ready to enter Pix", 32f, 750).apply { gravity = Gravity.CENTER })
-        bodyContainer.addView(label("Place your phone inside your headset when ready.", 15f, 400, 0.78f).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(20))
-        })
-
-        card {
-            addView(statusRow("Camera", if (camOk) "Ready" else "Skipped", camOk) { goTo(PAGE_CAMERA) })
-            addView(divider())
-            addView(statusRow("Pix Bridge", if (bridgeOk) "Ready · UID 2000" else "Off", bridgeOk) { goTo(PAGE_BRIDGE) })
-            addView(divider())
-            val inputLabel = when {
-                prefs.hands && prefs.dwell -> "Hands + Gaze"
-                prefs.hands -> "Hands"
-                prefs.dwell -> "Gaze"
-                else -> "Button / Controller"
-            }
-            addView(statusRow("Input", inputLabel, true) { goTo(PAGE_INPUT) })
-            addView(divider())
-            val preset = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
-            addView(statusRow("Profile", preset.label, true) { goTo(PAGE_OPTICS) })
-        }
-
-        footerContainer.addView(button("Start VR", true) { enter(true) }, params())
-        footerActionRow("Back", { goTo(PAGE_DIAGNOSTICS) }, "Try without headset") { enter(false) }
-    }
-
-    // ---------------------------------------------------------------- Navigation / Helpers
 
     private fun enter(stereo: Boolean) {
         if (prefs.room && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -887,7 +1053,7 @@ class StartActivity : ComponentActivity() {
     private fun card(build: LinearLayout.() -> Unit) {
         val view = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(16), dp(18), dp(16))
+            setPadding(dp(18), dp(15), dp(18), dp(15))
             background = GradientDrawable().apply {
                 cornerRadius = dp(24).toFloat()
                 setColor(0x24FFFFFF)
@@ -898,16 +1064,16 @@ class StartActivity : ComponentActivity() {
         bodyContainer.addView(view, params(bottom = 12))
     }
 
-    private fun heroBadge(text: String, ok: Boolean): View = label(text, if (text.length == 1) 34f else 18f, 800).apply {
+    private fun heroBadge(text: String, ok: Boolean): View = label(text, if (text.length == 1) 34f else 17f, 800).apply {
         gravity = Gravity.CENTER
         setTextColor(if (ok) 0xFF0E291A.toInt() else Color.WHITE)
         background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(if (ok) 0xFF5CE1A0.toInt() else 0x33FFFFFF)
         }
-        layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(82), dp(82)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            setMargins(0, dp(20), 0, dp(18))
+            setMargins(0, dp(16), 0, dp(16))
         }
     }
 
@@ -926,25 +1092,25 @@ class StartActivity : ComponentActivity() {
                 }
             }
             addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)))
-            addView(label(title, 16f, 600).apply { setPadding(dp(12), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(label("$value  ›", 14f, 600, if (ok) 0.9f else 0.8f))
+            addView(label(title, 15.5f, 600).apply { setPadding(dp(12), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(label("$value  ›", 13.5f, 600, if (ok) 0.9f else 0.8f))
         }
 
-    private fun bulletLine(text: String): View = label("•  $text", 14.5f, 450, 0.88f).apply {
-        setPadding(0, dp(5), 0, dp(5))
+    private fun bulletLine(text: String): View = label("•  $text", 14f, 450, 0.88f).apply {
+        setPadding(0, dp(4), 0, dp(4))
     }
 
     private fun stepChip(num: String, text: String): View = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(7), 0, dp(7))
+        setPadding(0, dp(6), 0, dp(6))
         val badge = label(num, 13f, 750).apply {
             gravity = Gravity.CENTER
             setTextColor(0xFF1C2433.toInt())
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
         }
         addView(badge, LinearLayout.LayoutParams(dp(26), dp(26)))
-        addView(label(text, 15f, 550, 0.92f).apply { setPadding(dp(12), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        addView(label(text, 14.5f, 550, 0.92f).apply { setPadding(dp(12), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
     }
 
     private fun divider(): View = View(this).apply {
@@ -961,12 +1127,12 @@ class StartActivity : ComponentActivity() {
         setLineSpacing(0f, 1.12f)
     }
 
-    private fun button(value: String, primary: Boolean, action: () -> Unit): View = label(value, 16.5f, 650).apply {
+    private fun button(value: String, primary: Boolean, action: () -> Unit): View = label(value, 16f, 650).apply {
         gravity = Gravity.CENTER
-        minHeight = dp(56)
+        minHeight = dp(54)
         if (primary) setTextColor(0xFF1C2433.toInt())
         val shape = GradientDrawable().apply {
-            cornerRadius = dp(28).toFloat()
+            cornerRadius = dp(27).toFloat()
             setColor(if (primary) Color.WHITE else 0x30FFFFFF)
         }
         background = RippleDrawable(ColorStateList.valueOf(0x33000000), shape, null)
@@ -977,7 +1143,7 @@ class StartActivity : ComponentActivity() {
 
     private fun ghostButton(value: String, action: () -> Unit): View = label(value, 14f, 600, 0.8f).apply {
         gravity = Gravity.CENTER
-        minHeight = dp(44)
+        minHeight = dp(42)
         isClickable = true
         isFocusable = true
         setOnClickListener { action() }
@@ -1005,10 +1171,10 @@ class StartActivity : ComponentActivity() {
     @Suppress("UseSwitchCompatOrMaterialCode")
     private fun toggle(title: String, value: Boolean, change: (Boolean) -> Unit): View = Switch(this).apply {
         text = title
-        textSize = 15.5f
+        textSize = 15f
         typeface = resources.getFont(R.font.inter)
         setTextColor(Color.WHITE)
-        minHeight = dp(52)
+        minHeight = dp(50)
         isChecked = value
         thumbTintList = ColorStateList.valueOf(Color.WHITE)
         trackTintList = ColorStateList(
@@ -1027,18 +1193,21 @@ class StartActivity : ComponentActivity() {
         const val KEY_PAGE = "pix_wizard_page"
         const val PAGE_STATUS = 0
         const val PAGE_CAMERA = 1
-        const val PAGE_BRIDGE = 2
-        const val PAGE_INPUT = 3
-        const val PAGE_ROOM = 4
-        const val PAGE_OPTICS = 5
-        const val PAGE_ACCESSIBILITY = 6
-        const val PAGE_DIAGNOSTICS = 7
-        const val PAGE_READY = 8
-        const val PAGE_COUNT = 9
+        const val PAGE_NOTIFICATIONS = 2
+        const val PAGE_BRIDGE = 3
+        const val PAGE_BATTERY = 4
+        const val PAGE_CONTROLLERS = 5
+        const val PAGE_PRIVACY = 6
+        const val PAGE_INPUT = 7
+        const val PAGE_OPTICS = 8
+        const val PAGE_COMFORT = 9
+        const val PAGE_DIAGNOSTICS = 10
+        const val PAGE_READY = 11
+        const val PAGE_COUNT = 12
 
         val PAGE_TITLES = arrayOf(
-            "Status", "Camera", "Pix Bridge", "Input", "Room",
-            "Optics", "Accessibility", "Diagnostics", "Ready",
+            "Status", "Camera", "Notifications", "Pix Bridge", "Battery", "Controllers",
+            "Privacy", "Input", "Optics", "Comfort", "Diagnostics", "Ready",
         )
         val BUSY_PHASES = setOf(
             PixPairingCoordinator.Phase.PAIRING,

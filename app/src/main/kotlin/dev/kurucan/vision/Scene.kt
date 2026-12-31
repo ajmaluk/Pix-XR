@@ -465,8 +465,23 @@ class Scene(
         environment.immersion = next / 100f
     }
 
+    private fun applyImmersionMode(next: ImmersionModes.Mode) {
+        val prevPause = immersionMode.pauseSecondaryWindows
+        immersionMode = next
+        environment.dim = next.envDim
+        if (next.pauseSecondaryWindows != prevPause && windows.size > 1) {
+            val active = focused ?: windows.lastOrNull()
+            for (w in windows) {
+                if (w !== active) {
+                    shell.call { it.setSurface(w.displayId, if (next.pauseSecondaryWindows) null else w.surface) }
+                }
+            }
+        }
+        toast("Mode: ${next.label}")
+    }
+
     private fun buildSettings() {
-        val rows = 19
+        val rows = 22
         val rowH = 0.080f
         val w = 1.46f
         home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
@@ -514,6 +529,12 @@ class Scene(
         toggle("Lens calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it }
         toggle("Articulated hand skeleton", prefs.articulatedHand) { prefs.articulatedHand = it }
         toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it }
+        toggle("Seated mode (default)", prefs.seatedMode) { prefs.seatedMode = it }
+        stepper("Mode", immersionMode.label) { d ->
+            val entries = ImmersionModes.Mode.entries
+            val next = entries[(immersionMode.ordinal + if (d >= 0) 1 else entries.size - 1) % entries.size]
+            applyImmersionMode(next)
+        }
         stepper("Text size", "${prefs.textScalePct}%") { d ->
             prefs.textScalePct = (prefs.textScalePct + d * 25).coerceIn(100, 150)
         }
@@ -541,6 +562,22 @@ class Scene(
             })
             label(home, "Rescan room", 0.3f, y, 0.042f, 600).z = 0.008f
         }
+        val y2 = rowY()
+        home.add(Element(-0.34f, y2, 0.54f, 0.1f, Shaders.SOLID).apply {
+            radius = 0.05f
+            color = floatArrayOf(1f, 1f, 1f, 0.16f)
+            onClick = { host.captureScreenshot() }
+        })
+        label(home, "Screenshot", -0.34f, y2, 0.042f, 600).z = 0.008f
+        home.add(Element(0.34f, y2, 0.54f, 0.1f, Shaders.SOLID).apply {
+            radius = 0.05f
+            color = floatArrayOf(1f, 1f, 1f, 0.16f)
+            onClick = {
+                if (windows.isNotEmpty()) summonFocused()
+                else toast("Open an app first")
+            }
+        })
+        label(home, "Summon app", 0.34f, y2, 0.042f, 600).z = 0.008f
     }
 
     private fun refreshStatus() {
@@ -1124,9 +1161,7 @@ class Scene(
             if (windows.isNotEmpty()) add(Triple(Glyph.MAP, "Map") { toggleMinimap() })
             if (windows.isNotEmpty()) add(Triple(Glyph.KEYBOARD, "Keys") { toggleKeyboard() })
             add(Triple(Glyph.CINEMA, immersionMode.label.take(6)) {
-                immersionMode = ImmersionModes.nextMode(immersionMode)
-                environment.dim = immersionMode.envDim
-                toast("Mode: ${immersionMode.label}")
+                applyImmersionMode(ImmersionModes.nextMode(immersionMode))
             })
             add(Triple(Glyph.CORNER, "Shot") { host.captureScreenshot() })
             for (qk in listOf(HudWidgets.QuickKind.FILES, HudWidgets.QuickKind.BROWSER)) {

@@ -67,13 +67,16 @@ class PixBridgeTest {
             notificationsAllowed = true,
         )
         assertTrue(PixBridge.shortStatusHint(ready).contains("active"))
-        assertEquals(8, PixBridge.nextRecommendedPage(ready))
+        assertEquals(11, PixBridge.nextRecommendedPage(ready))
 
         val noCam = ready.copy(cameraPermission = false)
         assertEquals(1, PixBridge.nextRecommendedPage(noCam))
 
+        val noNotif = ready.copy(notificationsAllowed = false)
+        assertEquals(2, PixBridge.nextRecommendedPage(noNotif))
+
         val noBridge = ready.copy(bridgeReady = false)
-        assertEquals(2, PixBridge.nextRecommendedPage(noBridge))
+        assertEquals(3, PixBridge.nextRecommendedPage(noBridge))
 
         val wifiOff = ready.copy(bridgeReady = false, wirelessDebuggingEnabled = false)
         assertTrue(PixBridge.shortStatusHint(wifiOff).contains("Wireless Debugging"))
