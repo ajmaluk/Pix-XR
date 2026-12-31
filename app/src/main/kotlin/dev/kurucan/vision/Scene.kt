@@ -117,6 +117,7 @@ class Scene(
 
     private var grabDistance = 2f
     private var grabBackup: GrabSnapshot? = null
+    private val grabController = GrabController()
     private var pressYaw = 0f
     private var pressPitch = 0f
     /** Head position in the room. */
@@ -551,6 +552,40 @@ class Scene(
             items.forEachIndexed { idx, (glyph, selected, action) ->
                 val x = (idx - (items.size - 1) / 2f) * step
                 button(p, glyph, x, trayY, bSize, selected = selected, glass = !selected, action = action)
+            }
+            // Grab options row: Axis lock, Angle snap, Tilt lock.
+            val optY = trayY - 0.155f
+            val opts = listOf(
+                ("Axis: ${win.axisLock.name.take(4)}" to (win.axisLock != GrabController.AxisLock.FREE)) to {
+                    win.axisLock = GrabController.nextAxisLock(win.axisLock)
+                    toast("Axis lock: ${win.axisLock.name}")
+                    buildWindow(win)
+                },
+                ("Snap: ${if (win.angleSnap == GrabController.AngleSnap.OFF) "OFF" else "${win.angleSnap.stepDeg.toInt()}°"}" to (win.angleSnap != GrabController.AngleSnap.OFF)) to {
+                    win.angleSnap = GrabController.nextAngleSnap(win.angleSnap)
+                    toast("Angle snap: ${win.angleSnap.name}")
+                    buildWindow(win)
+                },
+                ("Tilt: ${if (win.tiltLock) "LOCK" else "FREE"}" to win.tiltLock) to {
+                    win.tiltLock = !win.tiltLock
+                    toast(if (win.tiltLock) "Tilt locked upright" else "Tilt unlocked")
+                    buildWindow(win)
+                },
+            )
+            val optW = 0.31f
+            val optStep = 0.335f
+            p.add(Element(0f, optY, opts.size * optStep + 0.05f, 0.105f, Shaders.GLASS).apply {
+                radius = 0.0525f
+                color = floatArrayOf(0f, 0f, 0f, 0.12f)
+            })
+            opts.forEachIndexed { idx, (labelPair, action) ->
+                val x = (idx - (opts.size - 1) / 2f) * optStep
+                p.add(Element(x, optY, optW, 0.082f, Shaders.SOLID).apply {
+                    radius = 0.041f
+                    color = floatArrayOf(1f, 1f, 1f, if (labelPair.second) 0.30f else 0.10f)
+                    onClick = action
+                })
+                label(p, labelPair.first, x, optY, 0.032f, 600, 7.5f).z = 0.006f
             }
         }
         // Bottom-right corner: grab and drag to change width and height independently.
@@ -1029,6 +1064,7 @@ class Scene(
                 buildWindow(w)
             }
             e.grab && backup != null && !backup.window.closed -> {
+                grabController.cancel()
                 val panel = backup.window.panel
                 backup.pos.copyInto(panel.pos)
                 backup.targetPos.copyInto(panel.targetPos)
@@ -1040,6 +1076,7 @@ class Scene(
                 panel.targetScale = backup.targetScale
                 backup.window.distance = backup.distance
                 backup.window.movedByUser = backup.movedByUser
+                backup.window.worldLocked = true
             }
         }
         if (reason.isNotEmpty()) android.util.Log.d("Vision", "cancelInteraction: $reason")
@@ -1076,27 +1113,50 @@ class Scene(
         grabYaw = rayYaw()
         grabPitch = rayPitch()
         if (e?.grab == true) {
-            windows.firstOrNull { it.panel === h.panel }?.let { w ->
+            val w = windows.firstOrNull { it.panel === h.panel }
+            if (w != null) {
                 focus(w)
-                grabBackup = GrabSnapshot(
-                    window = w,
-                    pos = w.panel.pos.copyOf(),
-                    targetPos = w.panel.targetPos.copyOf(),
-                    yaw = w.panel.yaw,
-                    targetYaw = w.panel.targetYaw,
-                    pitch = w.panel.pitch,
-                    targetPitch = w.panel.targetPitch,
-                    scale = w.panel.scale,
-                    targetScale = w.panel.targetScale,
-                    distance = w.distance,
-                    movedByUser = w.movedByUser,
-                )
+                if (w.pinned) {
+                    toast("Window is pinned. Open … to unpin")
+                } else {
+                    grabBackup = GrabSnapshot(
+                        window = w,
+                        pos = w.panel.pos.copyOf(),
+                        targetPos = w.panel.targetPos.copyOf(),
+                        yaw = w.panel.yaw,
+                        targetYaw = w.panel.targetYaw,
+                        pitch = w.panel.pitch,
+                        targetPitch = w.panel.targetPitch,
+                        scale = w.panel.scale,
+                        targetScale = w.panel.targetScale,
+                        distance = w.distance,
+                        movedByUser = w.movedByUser,
+                    )
+                    val to = FloatArray(3) { h.panel.pos[it] - eye[it] }
+                    grabDistance = hypot(hypot(to[0], to[1]), to[2]).coerceAtLeast(0.3f)
+                    val winYaw = deg(atan2(-to[0], -to[2]))
+                    val winPitch = deg(asin((to[1] / grabDistance).coerceIn(-1f, 1f)))
+                    grabYaw = angle(winYaw - grabYaw)
+                    grabPitch = winPitch - grabPitch
+                    grabController.begin(
+                        GrabController.Pose(
+                            x = w.panel.targetPos[0],
+                            y = w.panel.targetPos[1],
+                            z = w.panel.targetPos[2],
+                            yawDeg = w.panel.targetYaw,
+                            pitchDeg = w.panel.targetPitch,
+                            distanceM = grabDistance,
+                            scale = w.panel.targetScale,
+                            worldLocked = w.worldLocked,
+                        ),
+                        rayYawDeg = rayYaw(),
+                        rayPitchDeg = rayPitch(),
+                        windowYawFromEyeDeg = winYaw,
+                        windowPitchFromEyeDeg = winPitch,
+                        handDepthM = if (handPressed) depthAtPress else 0f,
+                    )
+                }
             }
-            // Direction and distance of the window center as seen from the head.
-            val to = FloatArray(3) { h.panel.pos[it] - eye[it] }
-            grabDistance = hypot(hypot(to[0], to[1]), to[2]).coerceAtLeast(0.3f)
-            grabYaw = angle(deg(atan2(-to[0], -to[2])) - grabYaw)
-            grabPitch = deg(asin((to[1] / grabDistance).coerceIn(-1f, 1f))) - grabPitch
         }
         return e != null
     }
@@ -1125,12 +1185,29 @@ class Scene(
             }
             e?.grab == true -> {
                 val w = windows.firstOrNull { it.panel === p.panel } ?: return
+                if (w.pinned || !grabController.active) return
                 w.movedByUser = true
-                // Reaching forward pushes the window away, pulling back brings it closer.
-                val reach = if (handPressed && depthAtPress > 0.05f) handDepth / depthAtPress else 1f
-                val factor = if (abs(reach - 1f) < 0.06f) 1f else (reach - if (reach > 1f) 0.06f else -0.06f).coerceIn(0.4f, 2.5f).pow(3f)
-                place(w, rayYaw() + grabYaw, (rayPitch() + grabPitch).coerceIn(-60f, 60f), grabDistance * factor)
-                if (room.active || factor != 1f) showDistance(w)
+                val res = grabController.update(
+                    eyeX = eye[0],
+                    eyeY = eye[1],
+                    eyeZ = eye[2],
+                    rayYawDeg = rayYaw(),
+                    rayPitchDeg = rayPitch(),
+                    handDepthM = handDepth,
+                    hasHandDepth = handPressed && depthAtPress > 0.05f,
+                    axisLock = w.axisLock,
+                    angleSnap = w.angleSnap,
+                    tiltLock = w.tiltLock,
+                ) ?: return
+                w.panel.targetPos[0] = res.pose.x
+                w.panel.targetPos[1] = res.pose.y
+                w.panel.targetPos[2] = res.pose.z
+                w.panel.targetYaw = res.pose.yawDeg
+                w.panel.targetPitch = res.pose.pitchDeg
+                w.panel.targetScale = res.pose.scale
+                w.distance = res.pose.distanceM
+                w.worldLocked = res.pose.worldLocked
+                if (room.active || abs(res.pose.distanceM - grabDistance) > 0.08f) showDistance(w)
             }
             p.panel === home && tab == Tab.APPS -> {
                 val moved = angle(rayYaw() - grabYaw)
@@ -1155,6 +1232,17 @@ class Scene(
         grabBackup = null
         val e = p?.element ?: return true
         if (e.window != null) e.window!!.touchUp()
+        else if (e.grab && grabController.active) {
+            windows.firstOrNull { it.panel === p.panel }?.let { w ->
+                val committed = grabController.commit(
+                    GrabController.Pose(
+                        w.panel.targetPos[0], w.panel.targetPos[1], w.panel.targetPos[2],
+                        w.panel.targetYaw, w.panel.targetPitch, w.distance, w.panel.targetScale,
+                    ),
+                )
+                w.worldLocked = committed.worldLocked
+            }
+        }
         else if (e.corner) windows.firstOrNull { it.panel === p.panel }?.let { w ->
             w.preview?.let { (pw, ph) -> w.preview = null; w.resizeTo(pw, ph) }
             buildWindow(w)

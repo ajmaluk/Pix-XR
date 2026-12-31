@@ -28,6 +28,10 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
     var hidden = false
     var moreOpen = false
     var barState = WindowBar.State.IDLE
+    var axisLock = GrabController.AxisLock.FREE
+    var angleSnap = GrabController.AngleSnap.OFF
+    var tiltLock = false
+    var worldLocked = true
     /** Distance when placed (meters). */
     var distance = 2f
     private var lastFlip = 0L
