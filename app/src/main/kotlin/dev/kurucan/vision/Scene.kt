@@ -85,6 +85,7 @@ class Scene(
 
     private val windows = ArrayList<AppWindow>()
     private val windowLifecycle = WindowLifecycle(maxWindows = MAX_WINDOWS)
+    private val workspaceStore = WorkspaceStore().also { it.loadFrom(prefs.workspacesData) }
     private var palmSummonFired = false
     private var focused: AppWindow? = null
     private var homeVisible = true
@@ -302,36 +303,124 @@ class Scene(
             val selected = prefs.environment == i
             label(home, if (selected) "● ${names[i]}" else names[i], x, y - 0.125f, 0.045f, 650).apply { z = 0.01f; lift = 0.05f }
         }
-        if (prefs.environment != Environment.CAMERA) return
-        // Gradually turns the real world into the selected landscape.
-        val y = -0.56f
-        home.add(Element(0f, y, 1.26f, 0.14f, Shaders.GLASS).apply { radius = 0.07f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        label(home, "Blend", -0.57f, y, 0.042f, 600, align = -1f).z = 0.005f
-        for ((k, name) in listOf("Lake", "Moon", "Dunes").withIndex()) {
-            val x = -0.2f + k * 0.17f
-            home.add(Element(x, y, 0.15f, 0.085f, Shaders.SOLID).apply {
-                radius = 0.0425f
-                color = floatArrayOf(1f, 1f, 1f, if (prefs.blendKind == k) 0.32f else 0.1f)
-                hitPad = 0.01f
+        if (prefs.environment == Environment.CAMERA) {
+            // Gradually turns the real world into the selected landscape.
+            val y = -0.56f
+            home.add(Element(0f, y, 1.26f, 0.14f, Shaders.GLASS).apply { radius = 0.07f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+            label(home, "Blend", -0.57f, y, 0.042f, 600, align = -1f).z = 0.005f
+            for ((k, name) in listOf("Lake", "Moon", "Dunes").withIndex()) {
+                val x = -0.2f + k * 0.17f
+                home.add(Element(x, y, 0.15f, 0.085f, Shaders.SOLID).apply {
+                    radius = 0.0425f
+                    color = floatArrayOf(1f, 1f, 1f, if (prefs.blendKind == k) 0.32f else 0.1f)
+                    hitPad = 0.01f
+                    onClick = {
+                        prefs.blendKind = k
+                        environment.immersionKind = k
+                        if (immersion == 0) setImmersion(50)
+                        buildHome()
+                    }
+                })
+                label(home, name, x, y, 0.036f, 600).z = 0.008f
+            }
+            for ((glyph, x, d) in listOf(Triple(Glyph.MINUS, 0.3f, -25), Triple(Glyph.PLUS, 0.55f, 25))) {
+                home.add(Element(x, y, 0.095f, 0.095f, Shaders.SOLID).apply {
+                    radius = 0.0475f
+                    color = floatArrayOf(1f, 1f, 1f, 0.14f)
+                    hitPad = 0.012f
+                    onClick = { setImmersion(immersion + d); buildHome() }
+                })
+                home.add(Element(x, y, 0.048f, 0.048f, Shaders.IMAGE).apply { tex = text.glyph(glyph).id; z = 0.008f })
+            }
+            label(home, "$immersion%", 0.425f, y, 0.04f, 650).z = 0.005f
+        }
+        // Saved room layouts (save/restore window poses per room).
+        val ly = if (prefs.environment == Environment.CAMERA) -0.73f else -0.58f
+        home.add(Element(0f, ly, 1.26f, 0.125f, Shaders.GLASS).apply { radius = 0.0625f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        label(home, "Layouts", -0.57f, ly, 0.038f, 600, align = -1f).z = 0.005f
+        WorkspaceStore.DEFAULT_PRESETS.forEachIndexed { i, preset ->
+            val base = -0.18f + i * 0.30f
+            val saved = workspaceStore.get(preset) != null
+            home.add(Element(base, ly, 0.145f, 0.078f, Shaders.SOLID).apply {
+                radius = 0.039f
+                color = floatArrayOf(1f, 1f, 1f, if (saved) 0.30f else 0.11f)
                 onClick = {
-                    prefs.blendKind = k
-                    environment.immersionKind = k
-                    if (immersion == 0) setImmersion(50)
+                    if (saved) restoreWorkspace(preset) else saveWorkspace(preset)
                     buildHome()
                 }
             })
-            label(home, name, x, y, 0.036f, 600).z = 0.008f
-        }
-        for ((glyph, x, d) in listOf(Triple(Glyph.MINUS, 0.3f, -25), Triple(Glyph.PLUS, 0.55f, 25))) {
-            home.add(Element(x, y, 0.095f, 0.095f, Shaders.SOLID).apply {
-                radius = 0.0475f
-                color = floatArrayOf(1f, 1f, 1f, 0.14f)
-                hitPad = 0.012f
-                onClick = { setImmersion(immersion + d); buildHome() }
+            label(home, preset, base, ly, 0.032f, 600).z = 0.008f
+            home.add(Element(base + 0.10f, ly, 0.055f, 0.078f, Shaders.SOLID).apply {
+                radius = 0.028f
+                color = floatArrayOf(0.35f, 0.78f, 0.50f, 0.25f)
+                onClick = { saveWorkspace(preset); buildHome() }
             })
-            home.add(Element(x, y, 0.048f, 0.048f, Shaders.IMAGE).apply { tex = text.glyph(glyph).id; z = 0.008f })
+            label(home, "S", base + 0.10f, ly, 0.028f, 650).z = 0.008f
         }
-        label(home, "$immersion%", 0.425f, y, 0.04f, 650).z = 0.005f
+    }
+
+    fun saveWorkspace(name: String) {
+        val snap = WorkspaceStore.LayoutSnapshot(
+            name = name,
+            environment = prefs.environment,
+            savedAtMs = System.currentTimeMillis(),
+            windows = windows.map { w ->
+                WorkspaceStore.WindowPoseRecord(
+                    component = w.app.component,
+                    label = w.app.label,
+                    x = w.panel.targetPos[0],
+                    y = w.panel.targetPos[1],
+                    z = w.panel.targetPos[2],
+                    yawDeg = w.panel.targetYaw,
+                    pitchDeg = w.panel.targetPitch,
+                    scale = w.panel.targetScale,
+                    distanceM = w.distance,
+                    pixelW = w.pixelW,
+                    pixelH = w.pixelH,
+                    pinned = w.pinned,
+                    hidden = w.hidden,
+                    axisLock = w.axisLock,
+                    tiltLock = w.tiltLock,
+                )
+            },
+        )
+        workspaceStore.save(snap)
+        prefs.workspacesData = workspaceStore.serialize()
+        toast("Saved layout: $name (${snap.windows.size} win)")
+    }
+
+    fun restoreWorkspace(name: String) {
+        val snap = workspaceStore.get(name) ?: run {
+            toast("No saved layout: $name")
+            return
+        }
+        prefs.environment = snap.environment
+        environment.select(snap.environment)
+        for (rec in snap.windows) {
+            val existing = windows.firstOrNull { it.app.component == rec.component }
+            val win = existing ?: run {
+                val entry = apps.firstOrNull { it.component == rec.component } ?: continue
+                open(entry)
+                windows.firstOrNull { it.app.component == rec.component } ?: continue
+            }
+            win.panel.targetPos[0] = rec.x
+            win.panel.targetPos[1] = rec.y
+            win.panel.targetPos[2] = rec.z
+            win.panel.targetYaw = rec.yawDeg
+            win.panel.targetPitch = rec.pitchDeg
+            win.panel.targetScale = rec.scale
+            win.distance = rec.distanceM
+            win.pinned = rec.pinned
+            win.axisLock = rec.axisLock
+            win.tiltLock = rec.tiltLock
+            win.movedByUser = true
+            win.worldLocked = true
+            win.panel.settle()
+            setWindowHidden(win, rec.hidden)
+            buildWindow(win)
+        }
+        host.settingsChanged()
+        toast("Restored layout: $name")
     }
 
     /** How much of the real world turns into the landscape; when raised from 0 it starts from the current gaze direction. */
