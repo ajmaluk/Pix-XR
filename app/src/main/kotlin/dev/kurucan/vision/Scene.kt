@@ -501,17 +501,58 @@ class Scene(
         label(p, win.app.label, 0f, -0.14f, 0.045f, 600, 12f)
         p.add(Element(0f, 0f, w, h, Shaders.IMAGE).apply { radius = 0.055f; tex = win.tex; window = win; alpha = 0f; z = 0.001f })
 
-        val y = -h / 2 - 0.15f
-        button(p, Glyph.NEAR, 0.475f, y, 0.115f, glass = true) { push(win, 1 / 1.4f) }
-        button(p, Glyph.FAR, 0.61f, y, 0.115f, glass = true) { push(win, 1.4f) }
-        button(p, Glyph.CLOSE, -0.745f, y, 0.115f, glass = true) { close(win) }
-        button(p, Glyph.BACK, -0.61f, y, 0.115f, glass = true) { back(win) }
-        button(p, Glyph.APPS, -0.475f, y, 0.115f, glass = true) { setHome(true) }
-        button(p, Glyph.CINEMA, -0.34f, y, 0.115f, selected = cinema === win, glass = cinema !== win) { toggleCinema(win) }
-        p.add(Element(0f, y, 0.23f, 0.026f, Shaders.SOLID).apply { radius = 0.013f; color = floatArrayOf(1f, 1f, 1f, 0.75f); grab = true; hitPad = 0.04f })
-        button(p, Glyph.ROTATE, -0.205f, y, 0.115f, glass = true) { if (win.flip(true)) buildWindow(win) }
-        button(p, Glyph.MINUS, 0.205f, y, 0.115f, glass = true) { resize(win, -0.12f) }
-        button(p, Glyph.PLUS, 0.34f, y, 0.115f, glass = true) { resize(win, 0.12f) }
+        val bar = WindowBar.computeLayout(w, h, win.distance, p.scale)
+        val y = bar.barY
+        val pillState = WindowBar.resolveState(
+            pinned = win.pinned,
+            dragging = isDown && pressed?.panel === p && pressed?.element?.grab == true,
+            armed = isDown && pressed?.panel === p && pressed?.element?.grab == true,
+            hovered = hit?.panel === p && hit?.element?.grab == true,
+        )
+        win.barState = pillState
+        // Primary Vision Pro-style window bar: Close, Grab pill, More (...) only.
+        button(p, Glyph.CLOSE, bar.closeX, y, bar.buttonSize, glass = true) { close(win) }
+        p.add(Element(0f, y, bar.pillWidth, bar.pillHeight, Shaders.SOLID).apply {
+            radius = bar.pillHeight / 2f
+            color = WindowBar.pillColor(pillState)
+            grab = true
+            hitPad = bar.pillHitPad
+            z = 0.005f
+        })
+        button(p, Glyph.MORE, bar.moreX, y, bar.buttonSize, selected = win.moreOpen, glass = !win.moreOpen) {
+            win.moreOpen = !win.moreOpen
+            buildWindow(win)
+        }
+        // Secondary controls live cleanly inside the More (...) popover so nothing upstream is lost.
+        if (win.moreOpen) {
+            val trayY = y - bar.buttonSize * 1.18f
+            val items = listOf(
+                Triple(Glyph.BACK, false) { back(win) },
+                Triple(Glyph.APPS, false) { setHome(true) },
+                Triple(Glyph.CINEMA, cinema === win) { toggleCinema(win) },
+                Triple(Glyph.ROTATE, false) { if (win.flip(true)) buildWindow(win) },
+                Triple(Glyph.MINUS, false) { resize(win, -0.12f) },
+                Triple(Glyph.PLUS, false) { resize(win, 0.12f) },
+                Triple(Glyph.NEAR, false) { push(win, 1 / 1.4f) },
+                Triple(Glyph.FAR, false) { push(win, 1.4f) },
+                Triple(Glyph.PIN, win.pinned) {
+                    win.pinned = !win.pinned
+                    toast(if (win.pinned) "Window pinned" else "Window unpinned")
+                    buildWindow(win)
+                },
+            )
+            val bSize = 0.105f
+            val step = 0.122f
+            val trayW = items.size * step + 0.06f
+            p.add(Element(0f, trayY, trayW, 0.145f, Shaders.GLASS).apply {
+                radius = 0.0725f
+                color = floatArrayOf(0f, 0f, 0f, 0.12f)
+            })
+            items.forEachIndexed { idx, (glyph, selected, action) ->
+                val x = (idx - (items.size - 1) / 2f) * step
+                button(p, glyph, x, trayY, bSize, selected = selected, glass = !selected, action = action)
+            }
+        }
         // Bottom-right corner: grab and drag to change width and height independently.
         p.add(Element(w / 2 + 0.026f, -h / 2 - 0.027f, 0.1f, 0.1f, Shaders.IMAGE).apply {
             tex = text.glyph(Glyph.CORNER).id
@@ -1229,6 +1270,17 @@ class Scene(
             val target = if (e === over && (e.onClick != null || e.grab)) 1f else 0f
             e.hover += (target - e.hover) * ease
             e.press += ((if (isDown && pressed?.element === e) 1f else 0f) - e.press) * ease
+            if (e.grab) {
+                val win = windows.firstOrNull { it.panel === p }
+                if (win != null) {
+                    val active = isDown && pressed?.element === e
+                    val state = WindowBar.resolveState(win.pinned, active && !win.pinned, active, e === over)
+                    if (state != win.barState) {
+                        win.barState = state
+                        e.color = WindowBar.pillColor(state)
+                    }
+                }
+            }
         }
     }
 

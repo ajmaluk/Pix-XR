@@ -24,6 +24,10 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
         private set
     var size = 1f
     var movedByUser = false
+    var pinned = false
+    var hidden = false
+    var moreOpen = false
+    var barState = WindowBar.State.IDLE
     /** Distance when placed (meters). */
     var distance = 2f
     private var lastFlip = 0L

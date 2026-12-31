@@ -12,7 +12,10 @@ import kotlin.math.ceil
 
 class Tex(val id: Int, val width: Int, val height: Int)
 
-enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE }
+enum class Glyph {
+    APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE,
+    MORE, PIN, SUMMON, MAP, KEYBOARD, HIDE,
+}
 
 /** Renders text and icons into textures; the same text is never rendered twice. */
 class TextPainter(context: Context) {
@@ -106,6 +109,32 @@ class TextPainter(context: Context) {
             Glyph.IMMERSE -> {
                 c.drawCircle(48f, 48f, 32f, line)
                 c.drawArc(android.graphics.RectF(22f, 22f, 74f, 74f), 90f, 180f, true, fill)
+            }
+            Glyph.MORE -> for (x in listOf(24f, 48f, 72f)) c.drawCircle(x, 48f, 8f, fill)
+            Glyph.PIN -> {
+                c.drawCircle(48f, 30f, 14f, line)
+                c.drawLine(48f, 44f, 48f, 82f, line)
+                c.drawLine(32f, 44f, 64f, 44f, line)
+            }
+            Glyph.SUMMON -> {
+                c.drawRoundRect(22f, 24f, 74f, 62f, 8f, 8f, line)
+                c.drawLine(48f, 46f, 48f, 82f, line)
+                c.drawPath(Path().apply { moveTo(34f, 68f); lineTo(48f, 82f); lineTo(62f, 68f) }, line)
+            }
+            Glyph.MAP -> {
+                c.drawCircle(48f, 48f, 34f, line)
+                c.drawCircle(48f, 48f, 6f, fill)
+                c.drawCircle(30f, 32f, 6f, fill)
+                c.drawCircle(68f, 40f, 6f, fill)
+            }
+            Glyph.KEYBOARD -> {
+                c.drawRoundRect(12f, 26f, 84f, 70f, 8f, 8f, line)
+                for (x in listOf(26f, 40f, 54f, 68f)) c.drawCircle(x, 42f, 3.5f, fill)
+                c.drawLine(28f, 57f, 68f, 57f, line)
+            }
+            Glyph.HIDE -> {
+                c.drawArc(android.graphics.RectF(14f, 26f, 82f, 78f), 190f, 160f, false, line)
+                c.drawLine(22f, 24f, 74f, 76f, line)
             }
             Glyph.PLUS -> { c.drawLine(28f, 48f, 68f, 48f, line); c.drawLine(48f, 28f, 48f, 68f, line) }
         }
