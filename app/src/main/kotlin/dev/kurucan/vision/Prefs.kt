@@ -32,6 +32,12 @@ class Prefs(context: Context) {
     /** Screen-to-lens distance; smaller value = wider view. */
     var lensMm by int("lens", 42, 32..60)
     var distortion by int("distortion", 100, 0..160)
+    /** Accessibility & comfort defaults (physical exit is always available). */
+    var seatedMode by bool("seatedMode", true)
+    var highContrast by bool("highContrast", false)
+    var textScalePct by int("textScalePct", 100, 100..150)
+    var leftHanded by bool("leftHanded", false)
+    var reducedMotion by bool("reducedMotion", false)
 
     private fun bool(key: String, default: Boolean) = object : ReadWriteProperty<Prefs, Boolean> {
         override fun getValue(thisRef: Prefs, property: KProperty<*>) = store.getBoolean(key, default)

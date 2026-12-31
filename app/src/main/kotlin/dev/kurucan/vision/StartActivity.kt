@@ -145,6 +145,22 @@ class StartActivity : ComponentActivity() {
         }
 
         card {
+            addView(label("Accessibility & comfort", 18f, 650))
+            addView(label(
+                "Seated mode is on by default. Physical back/exit is always available.",
+                15f, 400, 0.8f,
+            ).apply { setPadding(0, dp(6), 0, dp(6)) })
+            addView(toggle("Seated mode (default)", prefs.seatedMode) { prefs.seatedMode = it })
+            addView(toggle("High contrast panels", prefs.highContrast) { prefs.highContrast = it })
+            addView(toggle("Left-handed layout", prefs.leftHanded) { prefs.leftHanded = it })
+            addView(toggle("Reduced motion", prefs.reducedMotion) { prefs.reducedMotion = it })
+            addView(button("Text size: ${prefs.textScalePct}%", false) {
+                prefs.textScalePct = AccessibilityAndController.nextTextScalePct(prefs.textScalePct)
+                render()
+            }, params(top = 8))
+        }
+
+        card {
             addView(label("Diagnostics", 18f, 650))
             addView(label(
                 "Optional overlay showing FPS, frame intervals, dropped frames, thermal/battery state, hand/camera status and window count. " +

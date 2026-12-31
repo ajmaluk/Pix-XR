@@ -503,20 +503,34 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     }
 
     override fun onGenericMotionEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(e)
-        val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
-        val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
-        post { it.onScroll(h, v) }
-        return true
+        if (e.actionMasked == MotionEvent.ACTION_SCROLL) {
+            val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            post { it.onScroll(h, v) }
+            return true
+        }
+        if (e.isFromSource(InputDevice.SOURCE_JOYSTICK) || e.isFromSource(InputDevice.SOURCE_GAMEPAD)) {
+            val vy = AccessibilityAndController.applyDeadzone(e.getAxisValue(MotionEvent.AXIS_Y))
+            val hx = AccessibilityAndController.applyDeadzone(e.getAxisValue(MotionEvent.AXIS_X))
+            if (vy != 0f || hx != 0f) {
+                post { it.onScroll(hx * 0.5f, -vy * 0.5f) }
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(e)
     }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         val down = e.action == KeyEvent.ACTION_DOWN
-        val gamepad = e.isFromSource(InputDevice.SOURCE_GAMEPAD)
-        when (e.keyCode) {
-            // The screen is unreachable inside a headset: volume up = click (hold = drag), volume down = home view.
-            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_HEADSETHOOK -> {
-                if (!stereo && e.keyCode == KeyEvent.KEYCODE_VOLUME_UP) return super.dispatchKeyEvent(e)
+        val gamepad = e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        val action = AccessibilityAndController.mapKey(
+            keyCode = e.keyCode,
+            isCtrlPressed = e.isCtrlPressed,
+            isGamepad = gamepad,
+            stereo = stereo,
+        )
+        when (action) {
+            AccessibilityAndController.ControllerAction.SELECT -> {
                 if (e.repeatCount == 0) {
                     val canceled = (e.flags and KeyEvent.FLAG_CANCELED) != 0
                     val src = if (e.keyCode == KeyEvent.KEYCODE_BUTTON_A) InputArbiter.Source.CONTROLLER else InputArbiter.Source.VOLUME
@@ -529,16 +543,22 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                     }
                 }
             }
-            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_Y -> {
-                if (!stereo && e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(e)
-                if (down && e.repeatCount == 0) post { it.onHome() }
-            }
-            KeyEvent.KEYCODE_BUTTON_B -> if (down && e.repeatCount == 0) post { it.onBack() }
-            KeyEvent.KEYCODE_BACK -> return super.dispatchKeyEvent(e)
-            else -> {
-                if (gamepad || e.isSystem) return super.dispatchKeyEvent(e)
-                val action = e.action; val code = e.keyCode; val meta = e.metaState
-                post { it.onKey(action, code, meta) }
+            AccessibilityAndController.ControllerAction.HOME -> if (down && e.repeatCount == 0) post { it.onHome() }
+            AccessibilityAndController.ControllerAction.BACK_OR_EXIT -> if (down && e.repeatCount == 0) post { it.onBack() }
+            AccessibilityAndController.ControllerAction.TOGGLE_MINIMAP -> if (down && e.repeatCount == 0) post { it.toggleMinimap() }
+            AccessibilityAndController.ControllerAction.TOGGLE_KEYBOARD -> if (down && e.repeatCount == 0) post { it.toggleKeyboard() }
+            AccessibilityAndController.ControllerAction.SUMMON_FOCUSED -> if (down && e.repeatCount == 0) post { it.summonFocused() }
+            AccessibilityAndController.ControllerAction.FOCUS_PREV -> if (down && e.repeatCount == 0) post { it.cycleFocus(-1) }
+            AccessibilityAndController.ControllerAction.FOCUS_NEXT -> if (down && e.repeatCount == 0) post { it.cycleFocus(1) }
+            AccessibilityAndController.ControllerAction.DPAD_LEFT,
+            AccessibilityAndController.ControllerAction.DPAD_RIGHT,
+            AccessibilityAndController.ControllerAction.DPAD_UP,
+            AccessibilityAndController.ControllerAction.DPAD_DOWN -> if (down && e.repeatCount == 0) post { it.onControllerNav(action) }
+            AccessibilityAndController.ControllerAction.NONE -> return super.dispatchKeyEvent(e)
+            AccessibilityAndController.ControllerAction.FORWARD_TO_APP -> {
+                if (e.isSystem) return super.dispatchKeyEvent(e)
+                val keyAction = e.action; val code = e.keyCode; val meta = e.metaState
+                post { it.onKey(keyAction, code, meta) }
             }
         }
         return true

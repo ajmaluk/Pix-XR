@@ -188,9 +188,19 @@ class Scene(
         buildHome()
     }
 
+    private fun a11y() = AccessibilityAndController.AccessibilityConfig(
+        seatedMode = prefs.seatedMode,
+        highContrast = prefs.highContrast,
+        textScalePct = prefs.textScalePct,
+        leftHanded = prefs.leftHanded,
+        reducedMotion = prefs.reducedMotion,
+        dwellEnabled = prefs.dwell,
+    )
+
     private fun label(panel: Panel, value: String, x: Float, y: Float, em: Float, weight: Int = 500, maxEm: Float = 40f, align: Float = 0f, alpha: Float = 1f): Element {
+        val scaledEm = em * a11y().textScale
         val t = text.text(value, weight, maxEm)
-        val h = em * t.height / TextPainter.PX
+        val h = scaledEm * t.height / TextPainter.PX
         val w = h * t.width / t.height
         return panel.add(Element(x - align * w / 2f, y, w, h, Shaders.IMAGE).apply {
             tex = t.id
@@ -438,9 +448,9 @@ class Scene(
     }
 
     private fun buildSettings() {
-        val rows = 12
-        val rowH = 0.112f
-        val w = 1.36f
+        val rows = 15
+        val rowH = 0.095f
+        val w = 1.42f
         home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         var index = 0
         fun rowY() = ((rows - 1) / 2f - index++) * rowH
@@ -480,6 +490,12 @@ class Scene(
         toggle("Wrist menu (turn your palm toward you)", prefs.wristMenu) { prefs.wristMenu = it }
         toggle("Record demo video (flat, 1080p)", prefs.demo) { prefs.demo = it }
         toggle("Diagnostics overlay", prefs.diagnostics) { prefs.diagnostics = it }
+        toggle("High contrast panels", prefs.highContrast) { prefs.highContrast = it }
+        toggle("Left-handed layout", prefs.leftHanded) { prefs.leftHanded = it }
+        toggle("Reduced motion", prefs.reducedMotion) { prefs.reducedMotion = it }
+        stepper("Text size", "${prefs.textScalePct}%") { d ->
+            prefs.textScalePct = (prefs.textScalePct + d * 25).coerceIn(100, 150)
+        }
         stepper("Volume", host.volume(0)) { host.volume(it) }
         stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
         stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
@@ -622,7 +638,7 @@ class Scene(
         button(p, Glyph.CLOSE, bar.closeX, y, bar.buttonSize, glass = true) { close(win) }
         p.add(Element(0f, y, bar.pillWidth, bar.pillHeight, Shaders.SOLID).apply {
             radius = bar.pillHeight / 2f
-            color = WindowBar.pillColor(pillState)
+            color = WindowBar.pillColor(pillState, highContrast = prefs.highContrast)
             grab = true
             hitPad = bar.pillHitPad
             z = 0.005f
@@ -785,7 +801,7 @@ class Scene(
         if (windows.isEmpty()) return
         val yaw = deg(atan2(headNow[8], headNow[10]))
         for (p in listOf(home, status)) { p.yaw = yaw; p.targetYaw = yaw }
-        tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
+        tabs.yaw = yaw + a11y().tabPanelYawOffsetDeg(); tabs.targetYaw = tabs.yaw
         windows.forEach { if (!it.pinned) { it.movedByUser = false; if (it.hidden) setWindowHidden(it, false) } }
         arrange()
         setHome(false)
@@ -856,7 +872,7 @@ class Scene(
         minimapVisible = !minimapVisible
         if (minimapVisible) {
             val yaw = deg(atan2(headNow[8], headNow[10]))
-            minimap.yaw = yaw - 24f
+            minimap.yaw = yaw + a11y().minimapYawOffsetDeg()
             minimap.targetYaw = minimap.yaw
             buildMinimap()
         }
@@ -1215,7 +1231,7 @@ class Scene(
             val yaw = rayYaw()
             if (abs(angle(yaw - home.yaw)) > 25f) {
                 home.yaw = yaw; home.targetYaw = yaw
-                tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
+                tabs.yaw = yaw + a11y().tabPanelYawOffsetDeg(); tabs.targetYaw = tabs.yaw
                 status.yaw = yaw; status.targetYaw = yaw
             }
             if (tab != Tab.APPS) show(Tab.APPS)
@@ -1249,11 +1265,36 @@ class Scene(
         else if (homeVisible && tab == Tab.APPS && v != 0f) goTo(page + if (v < 0) 1 else -1)
     }
 
+    /** Gamepad D-pad / analog stick control: page flip on home, yaw/distance nudge on focused window. */
+    fun onControllerNav(dir: AccessibilityAndController.ControllerAction) {
+        if (homeVisible && tab == Tab.APPS) {
+            when (dir) {
+                AccessibilityAndController.ControllerAction.DPAD_LEFT -> goTo(page - 1)
+                AccessibilityAndController.ControllerAction.DPAD_RIGHT -> goTo(page + 1)
+                else -> Unit
+            }
+            return
+        }
+        val win = focused ?: return
+        if (win.closed || win.pinned) return
+        when (dir) {
+            AccessibilityAndController.ControllerAction.DPAD_LEFT -> place(win, win.panel.targetYaw + 8f, win.panel.targetPitch, win.distance)
+            AccessibilityAndController.ControllerAction.DPAD_RIGHT -> place(win, win.panel.targetYaw - 8f, win.panel.targetPitch, win.distance)
+            AccessibilityAndController.ControllerAction.DPAD_UP -> push(win, 1.15f)
+            AccessibilityAndController.ControllerAction.DPAD_DOWN -> push(win, 1f / 1.15f)
+            else -> Unit
+        }
+    }
+
+    fun summonFocused() {
+        (focused ?: windows.lastOrNull())?.let(::summonWindow)
+    }
+
     fun recentered() {
         // While the room is tracked the world is fixed; only the UI moves to the gaze direction.
         val yaw = if (room.active) deg(atan2(headNow[8], headNow[10])) else 0f
         for (p in listOf(home, status, debugOverlay)) { p.yaw = yaw; p.targetYaw = yaw }
-        tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
+        tabs.yaw = yaw + a11y().tabPanelYawOffsetDeg(); tabs.targetYaw = tabs.yaw
         if (!room.active) windows.forEach { it.movedByUser = false }
         arrange()
     }
@@ -1756,7 +1797,7 @@ class Scene(
 
     fun update(dt: Float) {
         val now = SystemClock.uptimeMillis()
-        val ease = 1f - exp(-dt * 9f)
+        val ease = a11y().easeFactor(1f - exp(-dt * 9f))
         environment.update(dt)
         refreshStatus()
         if (toast.visible && now > toastUntil) toast.visible = false
@@ -1828,7 +1869,7 @@ class Scene(
                     val state = WindowBar.resolveState(win.pinned, active && !win.pinned, active, e === over)
                     if (state != win.barState) {
                         win.barState = state
-                        e.color = WindowBar.pillColor(state)
+                        e.color = WindowBar.pillColor(state, highContrast = prefs.highContrast)
                     }
                 }
             }
@@ -1950,7 +1991,7 @@ class Scene(
 
     /** Quest-style translucent ray line from the hand side toward the reticle/hit point. */
     private fun drawHandRay(dist: Float) {
-        val seg = HandInteraction.buildRaySegment(eye[0], eye[1], eye[2], ray[0], ray[1], ray[2], dist)
+        val seg = HandInteraction.buildRaySegment(eye[0], eye[1], eye[2], ray[0], ray[1], ray[2], dist, leftHanded = prefs.leftHanded)
         Matrix.setIdentityM(model, 0)
         Matrix.translateM(model, 0, seg.midX, seg.midY, seg.midZ)
         Matrix.rotateM(model, 0, seg.yawDeg, 0f, 1f, 0f)
