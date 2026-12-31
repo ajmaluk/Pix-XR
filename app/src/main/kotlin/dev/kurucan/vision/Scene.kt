@@ -60,6 +60,10 @@ class Scene(
     private val minimap = Panel(yaw = -24f, pitch = -14f, dist = 1.7f)
     private var minimapVisible = false
     private var minimapTick = 0L
+    private val keyboardPanel = Panel(pitch = -22f, dist = 1.45f)
+    private val virtualKeyboard = VirtualKeyboard()
+    private val keyboardKeyMap = HashMap<Element, VirtualKeyboard.KeyDef>()
+    private var keyboardVisible = false
     /** Small menu that opens above the hand when the palm faces the user. */
     private val wrist = Panel(dist = 1.2f)
     private var wristUntil = 0L
@@ -653,6 +657,9 @@ class Scene(
                 Triple(Glyph.MAP, minimapVisible) {
                     toggleMinimap()
                 },
+                Triple(Glyph.KEYBOARD, keyboardVisible) {
+                    toggleKeyboard()
+                },
             )
             val bSize = 0.105f
             val step = 0.122f
@@ -910,6 +917,112 @@ class Scene(
         }
     }
 
+    fun toggleKeyboard() {
+        keyboardVisible = !keyboardVisible
+        if (keyboardVisible) {
+            val yaw = deg(atan2(headNow[8], headNow[10]))
+            keyboardPanel.yaw = yaw
+            keyboardPanel.targetYaw = yaw
+            keyboardPanel.pitch = -22f
+            keyboardPanel.targetPitch = -22f
+            buildKeyboard()
+        }
+        keyboardPanel.visible = keyboardVisible
+    }
+
+    private fun buildKeyboard(): Unit = keyboardPanel.rebuild {
+        keyboardKeyMap.clear()
+        val rows = virtualKeyboard.rows()
+        val unitW = 0.115f
+        val keyH = 0.088f
+        val gap = 0.012f
+        val maxUnits = rows.maxOf { r -> r.sumOf { it.widthUnits.toDouble() }.toFloat() }
+        val panelW = maxUnits * (unitW + gap) + 0.08f
+        val panelH = rows.size * (keyH + gap) + 0.16f
+        keyboardPanel.add(Element(0f, 0f, panelW, panelH, Shaders.GLASS).apply {
+            radius = 0.06f
+            color = floatArrayOf(0f, 0f, 0f, 0.24f)
+        })
+        val headerY = panelH / 2f - 0.055f
+        val headerText = "${virtualKeyboard.language.name}  |  ${virtualKeyboard.preview.ifEmpty { "Tap keys (both hands)" }}"
+        label(keyboardPanel, headerText, 0f, headerY, 0.032f, 550, 28f).z = 0.006f
+        rows.forEachIndexed { rIdx, row ->
+            val y = headerY - 0.085f - rIdx * (keyH + gap)
+            val totalW = row.sumOf { (it.widthUnits * unitW + gap).toDouble() }.toFloat() - gap
+            var cursor = -totalW / 2f
+            for (key in row) {
+                val kw = key.widthUnits * unitW
+                val cx = cursor + kw / 2f
+                cursor += kw + gap
+                val el = keyboardPanel.add(Element(cx, y, kw, keyH, Shaders.SOLID).apply {
+                    radius = 0.02f
+                    color = if (key.action == VirtualKeyboard.KeyAction.TEXT) floatArrayOf(1f, 1f, 1f, 0.16f)
+                    else floatArrayOf(0.45f, 0.72f, 1f, 0.24f)
+                    hitPad = 0.008f
+                    z = 0.006f
+                    onClick = { handleVirtualKey(key, handIndex = 0) }
+                })
+                keyboardKeyMap[el] = key
+                label(keyboardPanel, key.label, cx, y, 0.034f, 600, 6f).z = 0.01f
+            }
+        }
+    }
+
+    private fun handleVirtualKey(key: VirtualKeyboard.KeyDef, handIndex: Int) {
+        if (!virtualKeyboard.allowHandTap(handIndex, SystemClock.uptimeMillis())) return
+        val out = virtualKeyboard.press(key)
+        val win = focused
+        when (out) {
+            is VirtualKeyboard.Output.Text -> {
+                if (win != null && !win.closed) shell.call { it.text(win.displayId, out.value) }
+                buildKeyboard()
+            }
+            VirtualKeyboard.Output.Space -> {
+                if (win != null && !win.closed) {
+                    shell.call { it.key(win.displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SPACE, 0) }
+                    shell.call { it.key(win.displayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SPACE, 0) }
+                }
+                buildKeyboard()
+            }
+            VirtualKeyboard.Output.Backspace -> {
+                if (win != null && !win.closed) {
+                    shell.call { it.key(win.displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, 0) }
+                    shell.call { it.key(win.displayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL, 0) }
+                }
+                buildKeyboard()
+            }
+            VirtualKeyboard.Output.Enter -> {
+                if (win != null && !win.closed) {
+                    shell.call { it.key(win.displayId, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0) }
+                    shell.call { it.key(win.displayId, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0) }
+                }
+                buildKeyboard()
+            }
+            VirtualKeyboard.Output.Close -> {
+                keyboardVisible = false
+                keyboardPanel.visible = false
+            }
+            VirtualKeyboard.Output.StateChanged -> buildKeyboard()
+        }
+    }
+
+    private fun trySecondaryKeyboardTap() {
+        if (!keyboardVisible || !keyboardPanel.visible || !hand2Seen) return
+        val hx = (tips2[0] + tips2[2]) * 0.5f
+        val hy = (tips2[1] + tips2[3]) * 0.5f
+        toWorld(hx, hy, rayDirScratch)
+        if (!keyboardPanel.intersect(eye, rayDirScratch, tmp)) return
+        val x = tmp[0]; val y = tmp[1]
+        for (i in keyboardPanel.elements.indices.reversed()) {
+            val e = keyboardPanel.elements[i]
+            if (!e.interactive) continue
+            if (abs(x - e.x) <= e.w / 2f + e.hitPad && abs(y - e.y) <= e.h / 2f + e.hitPad) {
+                keyboardKeyMap[e]?.let { key -> handleVirtualKey(key, handIndex = 1) }
+                return
+            }
+        }
+    }
+
     private fun openWrist() {
         // Slightly above the fingertips, in the direction of the hand.
         var x = 0f
@@ -934,6 +1047,7 @@ class Scene(
                 if (target != null) summonWindow(target)
             })
             if (windows.isNotEmpty()) add(Triple(Glyph.MAP, "Map") { toggleMinimap() })
+            if (windows.isNotEmpty()) add(Triple(Glyph.KEYBOARD, "Keys") { toggleKeyboard() })
             if (windowLifecycle.peekClosed().isNotEmpty() && windows.size < MAX_WINDOWS) {
                 add(Triple(Glyph.ROTATE, "Reopen") { reopenLastClosed() })
             }
@@ -1272,6 +1386,10 @@ class Scene(
         hand2Depth = depth
         val wasPinched = hand2Pinched
         hand2Pinched = pinched
+        if (keyboardVisible && !wasPinched && pinched) {
+            trySecondaryKeyboardTap()
+            return
+        }
         val win = focused
         if (win != null && !win.pinned && !homeVisible && !scanning && handSeen && handPressed && pinched && !twoHandResize.active) {
             val h2x = (tips2[0] + tips2[2]) * 0.5f
@@ -1573,6 +1691,7 @@ class Scene(
 
     private fun panels(): List<Panel> = buildList {
         if (wrist.alpha > 0.01f) add(wrist)
+        if (keyboardPanel.alpha > 0.01f) add(keyboardPanel)
         if (minimap.alpha > 0.01f) add(minimap)
         if (debugOverlay.alpha > 0.01f) add(debugOverlay)
         if (toast.alpha > 0.01f) add(toast)
@@ -1643,6 +1762,7 @@ class Scene(
         if (toast.visible && now > toastUntil) toast.visible = false
         if (scanning) updateScan()
         scan.visible = scanning
+        keyboardPanel.visible = keyboardVisible && !scanning
         minimap.visible = minimapVisible && !scanning && windows.isNotEmpty()
         if (minimap.visible && now - minimapTick > 400L) {
             minimapTick = now
@@ -1659,7 +1779,7 @@ class Scene(
             if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
             if (now > wristUntil || scanning) wrist.visible = false
         }
-        for (p in listOf(home, tabs, status, debugOverlay, minimap, toast, scan, wrist)) p.update(ease, eye)
+        for (p in listOf(home, tabs, status, debugOverlay, minimap, keyboardPanel, toast, scan, wrist)) p.update(ease, eye)
         for (w in windows) {
             w.panel.visible = !homeVisible && !scanning && !w.hidden && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)

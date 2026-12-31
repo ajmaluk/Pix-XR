@@ -160,6 +160,21 @@ class ShellService(base: Context) : IShellService.Stub() {
         )
     }
 
+    @Suppress("DEPRECATION")
+    override fun text(displayId: Int, chars: String?) {
+        if (chars.isNullOrEmpty() || !displays.containsKey(displayId)) return
+        // Single-character ASCII letters/digits map cleanly to KeyEvents via virtual keyboard;
+        // Unicode scripts (e.g. Malayalam) use ACTION_MULTIPLE KeyEvent scoped strictly to this virtual display.
+        val now = SystemClock.uptimeMillis()
+        val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        val events = kcm.getEvents(chars.toCharArray())
+        if (events != null && events.isNotEmpty()) {
+            for (ev in events) send(ev, displayId)
+        } else {
+            send(KeyEvent(now, chars, KeyCharacterMap.VIRTUAL_KEYBOARD, 0), displayId)
+        }
+    }
+
     private fun send(event: InputEvent, displayId: Int) {
         // Never inject input into the main display: only into displays we created.
         if (!displays.containsKey(displayId)) return
