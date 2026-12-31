@@ -39,6 +39,7 @@ class Scene(
         /** Retries if the shell service hasn't started. */
         fun reconnect()
         fun volume(step: Int): String
+        fun captureScreenshot()
         fun exit()
     }
 
@@ -139,6 +140,18 @@ class Scene(
     private var closeness = 0f
     private val tipTarget = FloatArray(10)
     private val tips = FloatArray(10)
+    private val handJoints = FloatArray(HandSkeleton.LANDMARK_COUNT * 2)
+    private var hasHandJoints = false
+    private val oneEuroX = OneEuroFilter()
+    private val oneEuroY = OneEuroFilter()
+    private val doublePinch = HandGestureExtras.DoublePinchDetector()
+    private val trackingRecovery = TrackingRecovery()
+    private var immersionMode = ImmersionModes.Mode.STANDARD
+    private val sessionStartedAtMs = SystemClock.uptimeMillis()
+    private var passthroughState = PassthroughState.State.OFF
+    private var guardianStatus = ExperimentalGuardian.Status(ExperimentalGuardian.AlertLevel.OFF, 0f, ExperimentalGuardian.SEATED_RADIUS_M, 0f)
+    private val guardianOrigin = FloatArray(3)
+    private var guardianOriginSet = false
     private val handNow = FloatArray(2)
     private val handPressAt = FloatArray(2)
     /** Where the user aimed before the fingers started closing; the click goes there. */
@@ -448,9 +461,9 @@ class Scene(
     }
 
     private fun buildSettings() {
-        val rows = 15
-        val rowH = 0.095f
-        val w = 1.42f
+        val rows = 19
+        val rowH = 0.080f
+        val w = 1.46f
         home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         var index = 0
         fun rowY() = ((rows - 1) / 2f - index++) * rowH
@@ -493,8 +506,16 @@ class Scene(
         toggle("High contrast panels", prefs.highContrast) { prefs.highContrast = it }
         toggle("Left-handed layout", prefs.leftHanded) { prefs.leftHanded = it }
         toggle("Reduced motion", prefs.reducedMotion) { prefs.reducedMotion = it }
+        toggle("Lens calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it }
+        toggle("Articulated hand skeleton", prefs.articulatedHand) { prefs.articulatedHand = it }
+        toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it }
         stepper("Text size", "${prefs.textScalePct}%") { d ->
             prefs.textScalePct = (prefs.textScalePct + d * 25).coerceIn(100, 150)
+        }
+        val perfPreset = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
+        stepper("Profile", perfPreset.label) { d ->
+            val next = if (d >= 0) PerformanceProfile.next(perfPreset) else PerformanceProfile.Preset.entries[(perfPreset.ordinal + PerformanceProfile.Preset.entries.size - 1) % PerformanceProfile.Preset.entries.size]
+            prefs.perfProfileOrdinal = next.ordinal
         }
         stepper("Volume", host.volume(0)) { host.volume(it) }
         stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
@@ -519,15 +540,45 @@ class Scene(
 
     private fun refreshStatus() {
         val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())
-        val hand = if (room.active && !room.tracked) "   ·   Finding position" else if (!prefs.hands) "" else if (handSeen) "   ·   Hand visible" else "   ·   Looking for hand"
-        val value = "$time   ·   ${thermal.batteryPercent}%   ·   ${thermal.batteryTemp.toInt()}°C" + hand +
-            if (windows.isNotEmpty()) "|w" else ""
+        val nowMs = SystemClock.uptimeMillis()
+        passthroughState = PassthroughState.evaluate(
+            realWorldSelected = prefs.environment == Environment.CAMERA,
+            cameraAllowed = thermal.level < ThermalGuard.Level.HOT,
+            thermalPaused = thermal.level >= ThermalGuard.Level.HOT,
+            arCoreActive = room.active,
+            arCoreTracked = room.tracked,
+            arCoreFresh = room.fresh,
+            hasRoomPano = environment.realWorld && !environment.isCamera,
+            hasLiveCameraTex = environment.isCamera,
+        )
+        val trState = if (room.active) trackingRecovery.update(room.tracked, nowMs) else TrackingRecovery.State.TRACKING
+        if (prefs.guardianEnabled) {
+            if (!guardianOriginSet) {
+                eye.copyInto(guardianOrigin)
+                guardianOriginSet = true
+            }
+            guardianStatus = ExperimentalGuardian.evaluate(true, guardianOrigin[0], guardianOrigin[2], eye[0], eye[2], prefs.seatedMode)
+        } else {
+            guardianOriginSet = false
+            guardianStatus = ExperimentalGuardian.evaluate(false, 0f, 0f, 0f, 0f, prefs.seatedMode)
+        }
+        val hand = if (!prefs.hands) "" else if (handSeen) " · Hand" else " · No hand"
+        val core = HudWidgets.formatStatusSummary(
+            timeText = time,
+            sessionMs = nowMs - sessionStartedAtMs,
+            batteryPct = thermal.batteryPercent,
+            batteryTempC = thermal.batteryTemp,
+            passthrough = passthroughState,
+            tracking = trState,
+            guardian = guardianStatus.level,
+        )
+        val value = core + hand + if (windows.isNotEmpty()) "|w" else ""
         if (value == statusText) return
         statusText = value
         status.rebuild {
             val hasWindows = windows.isNotEmpty()
-            status.add(Element(0f, if (hasWindows) 0.06f else 0f, if (prefs.hands || room.active) 1.15f else 0.74f, 0.09f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, 0f); blocks = false })
-            label(status, value.removeSuffix("|w"), 0f, if (hasWindows) 0.06f else 0f, 0.042f, 600).z = 0.005f
+            status.add(Element(0f, if (hasWindows) 0.06f else 0f, 1.56f, 0.09f, Shaders.GLASS).apply { radius = 0.045f; color = floatArrayOf(0f, 0f, 0f, if (prefs.highContrast) 0.45f else 0f); blocks = false })
+            label(status, value.removeSuffix("|w"), 0f, if (hasWindows) 0.06f else 0f, 0.032f, 600, 48f).z = 0.005f
             if (hasWindows) {
                 status.add(Element(-0.15f, -0.055f, 0.52f, 0.095f, Shaders.GLASS).apply {
                     radius = 0.0475f
@@ -605,12 +656,15 @@ class Scene(
         val center = home.yaw
         fun yawOf(w: AppWindow) = deg(atan2(-(w.panel.targetPos[0] - eye[0]), -(w.panel.targetPos[2] - eye[2])))
         val taken = windows.filter { it.movedByUser || it.pinned }.map(::yawOf).toMutableList()
+        val occupiedSlots = HashSet<WindowSlots.Slot>()
         for (w in windows.asReversed()) {
             if (w.movedByUser || w.pinned) continue
-            // Don't open on top of a manually placed window; use the nearest free direction.
-            val yaw = center + (floatArrayOf(0f, 45f, -45f, 90f, -90f).firstOrNull { o -> taken.none { abs(angle(it - center - o)) < 38f } } ?: 0f)
+            val slot = WindowSlots.pickFreeSlot(occupiedSlots)
+            occupiedSlots += slot
+            val preferred = slot.yawOffsetDeg
+            val yaw = center + (floatArrayOf(preferred, 0f, 38f, -38f, 90f, -90f).firstOrNull { o -> taken.none { abs(angle(it - center - o)) < 34f } } ?: preferred)
             taken += yaw
-            place(w, yaw, 0f, 2f)
+            place(w, yaw, 0f, slot.distanceM)
         }
         focused = windows.lastOrNull()
     }
@@ -1064,6 +1118,17 @@ class Scene(
             })
             if (windows.isNotEmpty()) add(Triple(Glyph.MAP, "Map") { toggleMinimap() })
             if (windows.isNotEmpty()) add(Triple(Glyph.KEYBOARD, "Keys") { toggleKeyboard() })
+            add(Triple(Glyph.CINEMA, immersionMode.label.take(6)) {
+                immersionMode = ImmersionModes.nextMode(immersionMode)
+                environment.dim = immersionMode.envDim
+                toast("Mode: ${immersionMode.label}")
+            })
+            add(Triple(Glyph.CORNER, "Shot") { host.captureScreenshot() })
+            for (qk in listOf(HudWidgets.QuickKind.FILES, HudWidgets.QuickKind.BROWSER)) {
+                HudWidgets.findQuickApp(apps, qk)?.let { entry ->
+                    add(Triple(Glyph.APPS, qk.label) { open(entry) })
+                }
+            }
             if (windowLifecycle.peekClosed().isNotEmpty() && windows.size < MAX_WINDOWS) {
                 add(Triple(Glyph.ROTATE, "Reopen") { reopenLastClosed() })
             }
@@ -1330,8 +1395,8 @@ class Scene(
             tips[i] += dx * k
             tips[i + 1] += dy * k
         }
-        handNow[0] = (tips[0] + tips[2]) / 2
-        handNow[1] = (tips[1] + tips[3]) / 2
+        handNow[0] = oneEuroX.filter((tips[0] + tips[2]) / 2, dt)
+        handNow[1] = oneEuroY.filter((tips[1] + tips[3]) / 2, dt)
         val now = SystemClock.uptimeMillis()
         if (!handPressed) {
             if (closeness < 0.55f) {
@@ -1403,8 +1468,20 @@ class Scene(
         handDepth += (depth - handDepth) * 0.25f
     }
 
+    fun setHandJoints(joints: FloatArray?) {
+        if (HandSkeleton.hasValidLandmarks(joints)) {
+            joints!!.copyInto(handJoints, 0, 0, HandSkeleton.LANDMARK_COUNT * 2)
+            hasHandJoints = true
+        } else {
+            hasHandJoints = false
+        }
+    }
+
     fun handGone() {
         handSeen = false
+        hasHandJoints = false
+        oneEuroX.reset()
+        oneEuroY.reset()
         handCapturePoseValid = false
         closeness = 0f
         if (directTap.cancel() == HandInteraction.TapEvent.CANCEL) {
@@ -1469,6 +1546,7 @@ class Scene(
     }
 
     fun handPress() {
+        if (HandGestureExtras.isInRestingZone(handNow[1])) return
         val source = InputArbiter.pinchSource(prefs.handPointer, lastStereo)
         if (inputArbiter.activeOwner != InputArbiter.Source.NONE) return
         activePinchSource = source
@@ -1559,7 +1637,11 @@ class Scene(
 
     fun handRelease() {
         if (!handPressed) return
-        if (release(activePinchSource)) {
+        val cleanClick = release(activePinchSource)
+        if (cleanClick) {
+            if (doublePinch.onPinchClick(SystemClock.uptimeMillis()) && windows.isNotEmpty() && !homeVisible) {
+                summonFocused()
+            }
             handPressed = false
             gazeStart = null
         }
@@ -1811,8 +1893,8 @@ class Scene(
         }
         debugOverlay.visible = prefs.diagnostics && !scanning && debugOverlayText.isNotEmpty()
         home.visible = homeVisible && !scanning
-        tabs.visible = home.visible
-        status.visible = home.visible
+        tabs.visible = home.visible && !immersionMode.hideChrome
+        status.visible = home.visible && !immersionMode.hideChrome
         val grabbing = isDown && pressed?.element?.grab == true
         wallAlpha += ((if (scanning) 1f else if (grabbing) 0.8f else 0f) - wallAlpha) * ease
         pageAnim += (page - pageAnim) * ease
@@ -1912,7 +1994,40 @@ class Scene(
         if (wallAlpha > 0.02f) drawWalls(viewProj)
         Gl.bind(0, environment.texture)
         for (panel in panels().asReversed()) for (e in panel.elements) drawElement(panel, e)
+        if (prefs.calibrationGrid) drawCalibrationGrid(viewProj, head)
         drawPointer()
+    }
+
+    /** Per-eye lens alignment / distortion calibration grid (Wave A+ review gate). */
+    private fun drawCalibrationGrid(viewProj: FloatArray, head: FloatArray) {
+        quad.use()
+        glUniformMatrix4fv(quad["uViewProj"], 1, false, viewProj, 0)
+        glUniform1i(quad["uMode"], Shaders.SOLID)
+        glUniform1f(quad["uPad"], 0.002f)
+        glUniform1f(quad["uHover"], 0f)
+        glUniform1f(quad["uAlpha"], 0.85f)
+        glUniform1f(quad["uRadius"], 0.004f)
+        glUniform4f(quad["uColor"], 0.35f, 0.92f, 1.0f, 0.85f)
+        val dist = 2.0f
+        Matrix.setIdentityM(model, 0)
+        Matrix.translateM(model, 0, eye[0], eye[1], eye[2])
+        Matrix.multiplyMM(model, 0, model.copyOf(), 0, head, 0)
+        Matrix.translateM(model, 0, 0f, 0f, -dist)
+        val baseM = model.copyOf()
+        for (i in -3..3) {
+            val offset = i * 0.28f
+            val thick = if (i == 0) 0.012f else 0.006f
+            // Vertical bar
+            Matrix.translateM(model, 0, baseM, 0, offset, 0f, 0f)
+            glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+            glUniform2f(quad["uSize"], thick, 1.68f)
+            drawUnit()
+            // Horizontal bar
+            Matrix.translateM(model, 0, baseM, 0, 0f, offset, 0f)
+            glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+            glUniform2f(quad["uSize"], 1.68f, thick)
+            drawUnit()
+        }
     }
 
     private fun drawWalls(viewProj: FloatArray) {
@@ -1985,8 +2100,45 @@ class Scene(
             drawUnit()
         }
         if (handSeen && !headGaze && inputArbiter.allowsHandRay()) drawHandRay(t)
-        if (handSeen) drawFingertips(t, tips, closeness)
+        if (handSeen) {
+            if (prefs.articulatedHand && hasHandJoints && !environment.reducedEffects) drawHandSkeleton(t)
+            drawFingertips(t, tips, closeness)
+        }
         if (hand2Seen) drawFingertips(t, tips2, hand2Closeness)
+    }
+
+    /** Renders MediaPipe's 21-landmark articulated bone overlay when thermal headroom allows. */
+    private fun drawHandSkeleton(depth: Float) {
+        val t = if (environment.realWorld) 20f else depth
+        val a = FloatArray(3)
+        val b = FloatArray(3)
+        quad.use()
+        glUniform1i(quad["uMode"], Shaders.SOLID)
+        glUniform1f(quad["uPad"], 0.002f)
+        glUniform1f(quad["uHover"], 0f)
+        glUniform1f(quad["uAlpha"], 0.72f)
+        glUniform4f(quad["uColor"], 0.45f, 0.85f, 1.0f, 0.72f)
+        for ((i0, i1) in HandSkeleton.BONES) {
+            toWorld(handJoints[i0 * 2], handJoints[i0 * 2 + 1], a)
+            toWorld(handJoints[i1 * 2], handJoints[i1 * 2 + 1], b)
+            val ax = eye[0] + a[0] * t; val ay = eye[1] + a[1] * t; val az = eye[2] + a[2] * t
+            val bx = eye[0] + b[0] * t; val by = eye[1] + b[1] * t; val bz = eye[2] + b[2] * t
+            val vx = bx - ax; val vy = by - ay; val vz = bz - az
+            val len = kotlin.math.sqrt(vx * vx + vy * vy + vz * vz)
+            if (len < 1e-4f) continue
+            val yawDeg = deg(atan2(-vx / len, -vz / len))
+            val pitchDeg = deg(asin((vy / len).coerceIn(-1f, 1f)))
+            Matrix.setIdentityM(model, 0)
+            Matrix.translateM(model, 0, (ax + bx) * 0.5f, (ay + by) * 0.5f, (az + bz) * 0.5f)
+            Matrix.rotateM(model, 0, yawDeg, 0f, 1f, 0f)
+            Matrix.rotateM(model, 0, pitchDeg, 1f, 0f, 0f)
+            Matrix.rotateM(model, 0, 90f, 1f, 0f, 0f)
+            val w = t * 0.0055f
+            glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+            glUniform2f(quad["uSize"], w, len)
+            glUniform1f(quad["uRadius"], w * 0.5f)
+            drawUnit()
+        }
     }
 
     /** Quest-style translucent ray line from the hand side toward the reticle/hit point. */

@@ -36,10 +36,10 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
     var distance = 2f
     private var lastFlip = 0L
 
-    /** Pixel size of the virtual display; freely resizable from the corner. */
-    var pixelW = if (startWide) LONG else SHORT
+    /** Pixel size of the virtual display; freely resizable from the corner. Default 960x600 per Wave A+ gate. */
+    var pixelW = WindowSlots.initialSize(startWide).first
         private set
-    var pixelH = if (startWide) SHORT else LONG
+    var pixelH = WindowSlots.initialSize(startWide).second
         private set
     val wide get() = pixelW > pixelH
     /** Size shown while dragging the corner, until released (meters). */

@@ -39,6 +39,7 @@ class CameraFeed(
     private val onHandCapturePose: (pose: FloatArray?, timeNs: Long, valid: Boolean) -> Unit = { _, _, _ -> },
     private val lookupPoseAt: (captureTimeNs: Long, outPose: FloatArray) -> Boolean = { _, _ -> false },
     private val onSecondaryHand: (tips: FloatArray?, closeness: Float, depth: Float, pinched: Boolean) -> Unit = { _, _, _, _ -> },
+    private val onHandJoints: (joints: FloatArray?) -> Unit = { },
 ) {
     /** While room scanning owns the camera, frames come from outside. */
     private val busy = AtomicBoolean()
@@ -310,6 +311,7 @@ class CameraFeed(
         val world = result.worldLandmarks().firstOrNull()
         if (hand == null || world == null) {
             handStatus = Diagnostics.HandStatus.SEARCHING
+            onHandJoints(null)
             handleSecondaryHand(null, null, 0f, project)
             stats(null)
             return pinch.lost()
@@ -346,10 +348,17 @@ class CameraFeed(
         val confidence = result.handedness().firstOrNull()?.firstOrNull()?.score() ?: 1f
         if (confidence < PinchDetector.MIN_CONFIDENCE) {
             handStatus = Diagnostics.HandStatus.LOW_CONFIDENCE
+            onHandJoints(null)
             handleSecondaryHand(null, null, 0f, project)
             stats(null)
             return pinch.lowConfidence()
         }
+        val joints = if (hand.size >= HandSkeleton.LANDMARK_COUNT) {
+            FloatArray(HandSkeleton.LANDMARK_COUNT * 2).also { out ->
+                for (j in 0 until HandSkeleton.LANDMARK_COUNT) project(hand[j].x(), hand[j].y(), out, j * 2)
+            }
+        } else null
+        onHandJoints(joints)
         val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
         lastPalm = palm
         stats(gap)

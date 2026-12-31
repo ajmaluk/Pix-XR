@@ -38,6 +38,12 @@ class Prefs(context: Context) {
     var textScalePct by int("textScalePct", 100, 100..150)
     var leftHanded by bool("leftHanded", false)
     var reducedMotion by bool("reducedMotion", false)
+    /** Wave A+ / C settings: performance profile (thermal ladder always overrides), calibration grid, hand skeleton, guardian. */
+    var perfProfileOrdinal by int("perfProfileOrdinal", PerformanceProfile.Preset.BALANCED.ordinal, 0..PerformanceProfile.Preset.entries.lastIndex)
+    var calibrationGrid by bool("calibrationGrid", false)
+    var articulatedHand by bool("articulatedHand", true)
+    var guardianEnabled by bool("guardianEnabled", false)
+    var mainSlot960x600 by bool("mainSlot960x600", true)
 
     private fun bool(key: String, default: Boolean) = object : ReadWriteProperty<Prefs, Boolean> {
         override fun getValue(thisRef: Prefs, property: KProperty<*>) = store.getBoolean(key, default)

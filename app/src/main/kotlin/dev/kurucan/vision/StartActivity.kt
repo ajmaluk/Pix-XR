@@ -123,16 +123,78 @@ class StartActivity : ComponentActivity() {
         list.addView(label("Put your phone in a headset and your apps open all around you.", 16f, 400, 0.75f).apply { setPadding(0, dp(6), 0, dp(24)) })
 
         card {
-            val state = runCatching { ShellClient.state(this@StartActivity) }.getOrDefault(ShellClient.State.NOT_RUNNING)
-            addView(label("App windows", 18f, 650))
-            val (message, action) = when (state) {
-                ShellClient.State.NOT_INSTALLED -> "Opening apps inside VR requires the free Shizuku app. No root needed." to "Install Shizuku"
-                ShellClient.State.NOT_RUNNING -> "Shizuku is installed but not running. Open it and complete “Start via Wireless debugging”. You need to repeat this after every reboot." to "Open Shizuku"
-                ShellClient.State.NO_PERMISSION -> "Shizuku is running. Last step: grant this app permission." to "Grant permission"
-                ShellClient.State.READY -> "Ready. Your apps will open as windows inside VR." to null
+            val report = runCatching { PixBridge.probe(this@StartActivity) }.getOrNull()
+            addView(label("Pix Setup & Bridge Wizard", 18f, 650))
+            if (report != null) {
+                val devTxt = when (report.developerOptionsEnabled) { true -> "ON"; false -> "OFF"; null -> "UNAVAIL" }
+                val wifiTxt = when (report.wirelessDebuggingEnabled) { true -> "ON"; false -> "OFF"; null -> "UNAVAIL" }
+                val ksTxt = if (report.keystoreIdentityPresent) "Keystore key OK" else "No key yet"
+                addView(label(
+                    "Shizuku: ${if (report.bridgeReady) "READY" else if (report.shizukuRunning) "NEED PERMISSION" else if (report.shizukuInstalled) "STOPPED" else "NOT INSTALLED"} · " +
+                        "ARCore: ${report.arCoreStatus} · Cam: ${if (report.cameraPermission) "OK" else "NEEDED"}\n" +
+                        "Dev Opts: $devTxt · Wireless Debug: $wifiTxt · $ksTxt · Internet perm: ${if (report.hasInternetPermission) "ON" else "OFF"}",
+                    13f, 500, 0.85f,
+                ).apply { setPadding(0, dp(6), 0, dp(6)) })
+                addView(label(PixBridge.recoveryGuidance(report), 14f, 400, 0.82f))
+                val shizukuState = runCatching { ShellClient.state(this@StartActivity) }.getOrDefault(ShellClient.State.NOT_INSTALLED)
+                val shizukuAction = when (shizukuState) {
+                    ShellClient.State.NOT_INSTALLED -> "1. Install Shizuku (recommended fallback)"
+                    ShellClient.State.NOT_RUNNING -> "1. Open Shizuku (start Wireless Debug)"
+                    ShellClient.State.NO_PERMISSION -> "1. Grant Shizuku permission to Pix"
+                    ShellClient.State.READY -> null
+                }
+                if (shizukuAction != null) addView(button(shizukuAction, false) { resolve(shizukuState) }, params(top = 10))
+                addView(button("Open Developer Options", false) {
+                    runCatching { startActivity(PixBridge.developerOptionsIntent()) }
+                        .onFailure { Toast.makeText(this@StartActivity, "Enable Developer Options in Settings -> About phone", Toast.LENGTH_SHORT).show() }
+                }, params(top = 8))
+                addView(button("Open Wireless Debugging", false) {
+                    runCatching { startActivity(PixBridge.wirelessDebuggingIntent(this@StartActivity)) }
+                        .onFailure { Toast.makeText(this@StartActivity, "Could not open Wireless Debugging", Toast.LENGTH_SHORT).show() }
+                }, params(top = 8))
+                addView(label(
+                    "Embedded ADB pairing (6-digit code staging):\n" +
+                        "Android requires TLS 1.3 + SPAKE2 + INTERNET permission to pair over 127.0.0.1. " +
+                        "INTERNET stays OFF until you approve it, so enter your code below to validate format & prepare a Keystore key; use Shizuku or the 1-line ADB command to start today.",
+                    12.5f, 400, 0.78f,
+                ).apply { setPadding(0, dp(10), 0, dp(6)) })
+                val codeInput = android.widget.EditText(this@StartActivity).apply {
+                    hint = "6-digit pairing code"
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                    setTextColor(Color.WHITE)
+                    setHintTextColor(0x99FFFFFF.toInt())
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(0x22000000) }
+                }
+                addView(codeInput, params(top = 4))
+                addView(button("Validate code & prepare Keystore key", false) {
+                    val code = PixBridge.validatePairingCode(codeInput.text.toString())
+                    if (code == null) {
+                        Toast.makeText(this@StartActivity, "Enter exactly 6 digits", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val ok = PixBridge.ensureKeystoreIdentity()
+                        Toast.makeText(
+                            this@StartActivity,
+                            if (ok) "Code format valid & Keystore key ready. Pair via Shizuku or ADB until TLS+SPAKE2/INTERNET gate is approved."
+                            else "Keystore key init failed on this device.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        render()
+                    }
+                }, params(top = 8))
+                addView(button("Copy 1-line computer ADB command", false) {
+                    val cm = getSystemService(android.content.ClipboardManager::class.java)
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Pix ADB", PixBridge.COMPUTER_ADB_COMMAND))
+                    Toast.makeText(this@StartActivity, "Copied ADB command", Toast.LENGTH_SHORT).show()
+                }, params(top = 8))
+                if (report.keystoreIdentityPresent) {
+                    addView(button("Revoke Pix Bridge Keystore key", false) {
+                        PixBridge.revokeKeystoreIdentity()
+                        Toast.makeText(this@StartActivity, "Bridge key revoked", Toast.LENGTH_SHORT).show()
+                        render()
+                    }, params(top = 8))
+                }
             }
-            addView(label(message, 15f, 400, 0.8f).apply { setPadding(0, dp(6), 0, 0) })
-            if (action != null) addView(button(action, false) { resolve(state) }, params(top = 14))
         }
 
         card {
@@ -160,6 +222,22 @@ class StartActivity : ComponentActivity() {
                 15f, 400, 0.8f,
             ).apply { setPadding(0, dp(6), 0, dp(6)) })
             addView(toggle("Record demo video", prefs.demo) { prefs.demo = it })
+        }
+
+        card {
+            addView(label("Optics, performance & immersion", 18f, 650))
+            val preset = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
+            addView(label(
+                "Thermal ladder always overrides profile limits (43°C pauses camera, 47°C exits). Hold Volume Down 1.5s inside VR for emergency exit.",
+                13.5f, 400, 0.8f,
+            ).apply { setPadding(0, dp(6), 0, dp(6)) })
+            addView(button("Profile: ${preset.label}", false) {
+                prefs.perfProfileOrdinal = PerformanceProfile.next(preset).ordinal
+                render()
+            }, params(top = 6))
+            addView(toggle("Per-eye lens calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it })
+            addView(toggle("Articulated 21-point hand skeleton", prefs.articulatedHand) { prefs.articulatedHand = it })
+            addView(toggle("Guardian (EXPERIMENTAL — NOT safety)", prefs.guardianEnabled) { prefs.guardianEnabled = it })
         }
 
         card {

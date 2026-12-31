@@ -41,6 +41,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private val thermalController = ThermalController()
     @Volatile private var currentRung = ThermalController.Rung.FULL
     private var secondarySuspended = false
+    private var volumeDownSinceMs = 0L
+    @Volatile private var screenshotRequested = false
+    private var audioFocusRequest: android.media.AudioFocusRequest? = null
     private lateinit var shell: ShellClient
     private lateinit var pinch: PinchDetector
     private lateinit var camera: CameraFeed
@@ -149,6 +152,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 onSecondaryHand = { tips, close, depth, pinched ->
                     post { it.secondaryHandUpdate(tips, close, depth, pinched) }
                 },
+                onHandJoints = { joints ->
+                    post { it.setHandJoints(joints) }
+                },
             ).also { it.cameraIntrinsics = deviceProfile.camera }
 
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -200,6 +206,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         started = true
         runCatching { head.start() }.onFailure { Log.w("Pix", "head start", it) }
         runCatching { thermal.start() }.onFailure { Log.w("Pix", "thermal start", it) }
+        requestAudioFocusSafely()
         view.onResume()
         applyCamera()
         // Reattach app displays that were stopped while in the background.
@@ -217,6 +224,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         camera.configure(passthrough = false, hands = false)
         head.stop()
         thermal.stop()
+        abandonAudioFocusSafely()
         persistSessionLog()
         view.onPause()
         started = false
@@ -287,6 +295,59 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         }
     }
 
+    private fun requestAudioFocusSafely() = runCatching {
+        val attrs = android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+            .build()
+        val req = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attrs)
+            .build()
+        audioFocusRequest = req
+        audio.requestAudioFocus(req)
+    }
+
+    private fun abandonAudioFocusSafely() = runCatching {
+        audioFocusRequest?.let { audio.abandonAudioFocusRequest(it) }
+        audioFocusRequest = null
+    }
+
+    override fun captureScreenshot() {
+        screenshotRequested = true
+        post { it.toast("Saving screenshot to Pictures/Pix…") }
+    }
+
+    private fun saveScreenshotIfRequested() {
+        if (!screenshotRequested) return
+        screenshotRequested = false
+        val w = width; val h = height
+        if (w <= 1 || h <= 1) return
+        val buf = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder())
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+        io.execute {
+            runCatching {
+                val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                buf.rewind()
+                bmp.copyPixelsFromBuffer(buf)
+                val flipped = android.graphics.Bitmap.createBitmap(bmp, 0, 0, w, h, android.graphics.Matrix().apply { postScale(1f, -1f) }, false)
+                bmp.recycle()
+                val name = "pix-shot-${java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())}.png"
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/Pix")
+                }
+                val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("insert failed")
+                contentResolver.openOutputStream(uri)?.use { flipped.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, it) }
+                flipped.recycle()
+                post { it.toast("Saved screenshot: Pictures/Pix/$name") }
+            }.onFailure { err ->
+                Log.w("Pix", "screenshot failed", err)
+                post { s -> s.toast("Screenshot failed: ${err.message}") }
+            }
+        }
+    }
+
     private fun evaluateThermalLadder() {
         val reading = ThermalController.ThermalReading(
             androidThermalStatus = thermal.thermalStatus,
@@ -295,35 +356,38 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         )
         val prev = currentRung
         val next = thermalController.evaluate(reading, SystemClock.uptimeMillis())
-        if (next == prev) return
+        val profile = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
+        val eff = PerformanceProfile.resolve(profile, next)
         currentRung = next
-        camera.applyThermalRung(next)
-        camera.allowTwoHands = !next.envEffectsReduced
-        if (next.renderScale != prev.renderScale) lensDirty = true
-        post { s ->
-            s.environment.reducedEffects = next.envEffectsReduced
-            if (next.suspendSecondary != secondarySuspended) {
-                secondarySuspended = next.suspendSecondary
-                val focused = s.focusedWindow
-                s.openWindows().forEach { w ->
-                    if (w !== focused) {
-                        shell.call { it.setSurface(w.displayId, if (secondarySuspended) null else w.surface) }
+        camera.allowTwoHands = eff.allowTwoHands
+        if (next != prev) {
+            camera.applyThermalRung(next)
+            lensDirty = true
+            post { s ->
+                s.environment.reducedEffects = eff.envEffectsReduced
+                if (next.suspendSecondary != secondarySuspended) {
+                    secondarySuspended = next.suspendSecondary
+                    val focused = s.focusedWindow
+                    s.openWindows().forEach { w ->
+                        if (w !== focused) {
+                            shell.call { it.setSurface(w.displayId, if (secondarySuspended) null else w.surface) }
+                        }
+                    }
+                    if (secondarySuspended && s.windowCount > 1) {
+                        s.toast("Warm phone: background windows paused")
                     }
                 }
-                if (secondarySuspended && s.windowCount > 1) {
-                    s.toast("Warm phone: background windows paused")
-                }
             }
-        }
-        if (next.pauseCamera && !prev.pauseCamera) {
-            pinch.reset()
-            post { it.cancelInteraction("thermal_ladder_pause") }
-            runOnUiThread(::applyCamera)
-        }
-        if (next.safeExit && !prev.safeExit) {
-            runOnUiThread {
-                Toast.makeText(this, "VR was closed because the phone got too hot. Let it cool down for a bit.", Toast.LENGTH_LONG).show()
-                finish()
+            if (next.pauseCamera && !prev.pauseCamera) {
+                pinch.reset()
+                post { it.cancelInteraction("thermal_ladder_pause") }
+                runOnUiThread(::applyCamera)
+            }
+            if (next.safeExit && !prev.safeExit) {
+                runOnUiThread {
+                    Toast.makeText(this, "VR was closed because the phone got too hot. Let it cool down for a bit.", Toast.LENGTH_LONG).show()
+                    finish()
+                }
             }
         }
     }
@@ -572,7 +636,26 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                     }
                 }
             }
-            AccessibilityAndController.ControllerAction.HOME -> if (down && e.repeatCount == 0) post { it.onHome() }
+            AccessibilityAndController.ControllerAction.HOME -> {
+                if (e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && stereo) {
+                    if (down && e.repeatCount == 0) {
+                        volumeDownSinceMs = SystemClock.uptimeMillis()
+                    } else if (down && volumeDownSinceMs > 0L && SystemClock.uptimeMillis() - volumeDownSinceMs >= 1500L) {
+                        volumeDownSinceMs = 0L
+                        Log.i("Pix", "Emergency exit triggered by volume-down hold")
+                        pinch.reset()
+                        post { it.cancelInteraction("emergency_exit") }
+                        Toast.makeText(this, "Emergency exit", Toast.LENGTH_SHORT).show()
+                        finish()
+                    } else if (!down) {
+                        val held = SystemClock.uptimeMillis() - volumeDownSinceMs
+                        volumeDownSinceMs = 0L
+                        if (held in 1..1499) post { it.onHome() }
+                    }
+                } else if (down && e.repeatCount == 0) {
+                    post { it.onHome() }
+                }
+            }
             AccessibilityAndController.ControllerAction.BACK_OR_EXIT -> if (down && e.repeatCount == 0) post { it.onBack() }
             AccessibilityAndController.ControllerAction.TOGGLE_MINIMAP -> if (down && e.repeatCount == 0) post { it.toggleMinimap() }
             AccessibilityAndController.ControllerAction.TOGGLE_KEYBOARD -> if (down && e.repeatCount == 0) post { it.toggleKeyboard() }
@@ -749,6 +832,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         s.pointWithHand(headM, dt, stereo, touching)
         s.update(dt)
         if (stereo) drawStereo(s) else drawMono(s)
+        saveScreenshotIfRequested()
         recordDemo(s, dt)
     }
 
@@ -934,8 +1018,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (lensMesh != 0) glDeleteBuffers(1, intArrayOf(lensMesh), 0)
         lensMesh = Gl.buffer(data)
 
-        // At the center, 1 = the screen's native resolution; adaptive thermal ladder scales down gracefully under heat.
-        val quality = currentRung.renderScale
+        // At the center, 1 = the screen's native resolution; profile capped by thermal ladder (thermal always overrides).
+        val eff = PerformanceProfile.resolve(PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal), currentRung)
+        val quality = eff.renderScale
         val density = prefs.lensMm / 1000f * metrics.xdpi / 0.0254f * quality
         val ew = max(64, ((lens.outer + lens.inner) * density).toInt())
         val eh = max(64, (lens.vertical * 2 * density).toInt())
