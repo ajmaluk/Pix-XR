@@ -41,6 +41,16 @@ class StartActivity : ComponentActivity() {
     private val binderReady = Shizuku.OnBinderReceivedListener { runOnUiThread(::render) }
     private val binderDead = Shizuku.OnBinderDeadListener { runOnUiThread(::render) }
     private val permission = Shizuku.OnRequestPermissionResultListener { _, _ -> runOnUiThread(::render) }
+    private val bridgeWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val bridgeListener: () -> Unit = { runOnUiThread(::render) }
+    @Volatile private var discoveredPairingPort: Int? = null
+    @Volatile private var discoveredConnectPort: Int? = null
+    @Volatile private var bridgeStatusMessage: String = ""
+    @Volatile private var bridgeBusy = false
+    private var draftPairingPort = ""
+    private var draftPairingCode = ""
+    private var pairingMdns: io.github.muntashirakon.adb.android.AdbMdns? = null
+    private var connectMdns: io.github.muntashirakon.adb.android.AdbMdns? = null
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         prefs.hands = granted
         if (!granted) Toast.makeText(this, "Hand tracking doesn't work without camera permission", Toast.LENGTH_SHORT).show()
@@ -89,6 +99,17 @@ class StartActivity : ComponentActivity() {
             .onFailure { android.util.Log.w("Pix", "Shizuku dead listener", it) }
         runCatching { Shizuku.addRequestPermissionResultListener(permission) }
             .onFailure { android.util.Log.w("Pix", "Shizuku perm listener", it) }
+        PixBridgeSession.addListener(bridgeListener)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        startBridgeDiscovery()
+    }
+
+    override fun onStop() {
+        stopBridgeDiscovery()
+        super.onStop()
     }
 
     override fun onResume() {
@@ -97,10 +118,44 @@ class StartActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        stopBridgeDiscovery()
+        PixBridgeSession.removeListener(bridgeListener)
+        bridgeWorker.shutdownNow()
         runCatching { Shizuku.removeBinderReceivedListener(binderReady) }
         runCatching { Shizuku.removeBinderDeadListener(binderDead) }
         runCatching { Shizuku.removeRequestPermissionResultListener(permission) }
         super.onDestroy()
+    }
+
+    private fun startBridgeDiscovery() {
+        if (pairingMdns != null) return
+        runCatching {
+            pairingMdns = io.github.muntashirakon.adb.android.AdbMdns(
+                this,
+                io.github.muntashirakon.adb.android.AdbMdns.SERVICE_TYPE_TLS_PAIRING,
+            ) { _, port ->
+                if (PixBridge.isValidPort(port) && discoveredPairingPort != port) {
+                    discoveredPairingPort = port
+                    runOnUiThread(::render)
+                }
+            }.also { it.start() }
+            connectMdns = io.github.muntashirakon.adb.android.AdbMdns(
+                this,
+                io.github.muntashirakon.adb.android.AdbMdns.SERVICE_TYPE_TLS_CONNECT,
+            ) { _, port ->
+                if (PixBridge.isValidPort(port) && discoveredConnectPort != port) {
+                    discoveredConnectPort = port
+                    runOnUiThread(::render)
+                }
+            }.also { it.start() }
+        }.onFailure { android.util.Log.w("Pix", "mDNS discovery start failed", it) }
+    }
+
+    private fun stopBridgeDiscovery() {
+        runCatching { pairingMdns?.stop() }
+        runCatching { connectMdns?.stop() }
+        pairingMdns = null
+        connectMdns = null
     }
 
     private fun render() {
@@ -153,45 +208,113 @@ class StartActivity : ComponentActivity() {
                         .onFailure { Toast.makeText(this@StartActivity, "Could not open Wireless Debugging", Toast.LENGTH_SHORT).show() }
                 }, params(top = 8))
                 addView(label(
-                    "Embedded ADB pairing (6-digit code staging):\n" +
-                        "Android requires TLS 1.3 + SPAKE2 + INTERNET permission to pair over 127.0.0.1. " +
-                        "INTERNET stays OFF until you approve it, so enter your code below to validate format & prepare a Keystore key; use Shizuku or the 1-line ADB command to start today.",
-                    12.5f, 400, 0.78f,
+                    "Embedded Pix Bridge (TLS 1.3 + SPAKE2 on 127.0.0.1 — no separate Shizuku needed):\n" +
+                        "Privacy: INTERNET permission is used strictly for loopback (127.0.0.1 / ::1) Android Wireless Debugging. " +
+                        "No cloud, telemetry, or external traffic. Enforced in code + network_security_config.\n" +
+                        "Detected ports — Pairing: ${discoveredPairingPort ?: "not open"} · Connect: ${discoveredConnectPort ?: "off"}\n" +
+                        "Limits: pairing persistence & reboot recovery are NOT guaranteed on all One UI versions.",
+                    12.5f, 400, 0.80f,
                 ).apply { setPadding(0, dp(10), 0, dp(6)) })
-                val codeInput = android.widget.EditText(this@StartActivity).apply {
-                    hint = "6-digit pairing code"
+                if (bridgeStatusMessage.isNotEmpty()) {
+                    addView(label(bridgeStatusMessage, 13f, 600, 0.95f).apply { setPadding(0, dp(2), 0, dp(6)) })
+                }
+                val portInput = android.widget.EditText(this@StartActivity).apply {
+                    hint = "Pairing port (auto-filled when dialog open)"
                     inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                    setText(draftPairingPort.ifEmpty { discoveredPairingPort?.toString().orEmpty() })
                     setTextColor(Color.WHITE)
                     setHintTextColor(0x99FFFFFF.toInt())
                     setPadding(dp(14), dp(10), dp(14), dp(10))
                     background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(0x22000000) }
+                    addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { draftPairingPort = s?.toString().orEmpty() }
+                        override fun afterTextChanged(s: android.text.Editable?) = Unit
+                    })
                 }
-                addView(codeInput, params(top = 4))
-                addView(button("Validate code & prepare Keystore key", false) {
+                val codeInput = android.widget.EditText(this@StartActivity).apply {
+                    hint = "6-digit pairing code"
+                    inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                    setText(draftPairingCode)
+                    setTextColor(Color.WHITE)
+                    setHintTextColor(0x99FFFFFF.toInt())
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(0x22000000) }
+                    addTextChangedListener(object : android.text.TextWatcher {
+                        override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
+                        override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) { draftPairingCode = s?.toString().orEmpty() }
+                        override fun afterTextChanged(s: android.text.Editable?) = Unit
+                    })
+                }
+                addView(portInput, params(top = 4))
+                addView(codeInput, params(top = 6))
+                addView(button(if (bridgeBusy) "Pairing / connecting…" else "Pair & Start Pix Bridge", true) {
+                    if (bridgeBusy) return@button
                     val code = PixBridge.validatePairingCode(codeInput.text.toString())
+                    val port = portInput.text.toString().trim().toIntOrNull() ?: discoveredPairingPort
                     if (code == null) {
-                        Toast.makeText(this@StartActivity, "Enter exactly 6 digits", Toast.LENGTH_SHORT).show()
-                    } else {
-                        val ok = PixBridge.ensureKeystoreIdentity()
-                        Toast.makeText(
-                            this@StartActivity,
-                            if (ok) "Code format valid & Keystore key ready. Pair via Shizuku or ADB until TLS+SPAKE2/INTERNET gate is approved."
-                            else "Keystore key init failed on this device.",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        render()
+                        Toast.makeText(this@StartActivity, "Enter the exact 6-digit pairing code", Toast.LENGTH_SHORT).show()
+                        return@button
+                    }
+                    if (port == null || !PixBridge.isValidPort(port)) {
+                        Toast.makeText(this@StartActivity, "Open 'Pair device with pairing code' or enter pairing port", Toast.LENGTH_LONG).show()
+                        return@button
+                    }
+                    bridgeBusy = true
+                    bridgeStatusMessage = "Pairing via loopback TLS 1.3 + SPAKE2 on 127.0.0.1:$port…"
+                    render()
+                    bridgeWorker.execute {
+                        val client = PixAdbClient.getInstance(this@StartActivity)
+                        val pairRes = client.pairLoopback(port, code)
+                        val startRes = if (pairRes.isSuccess) client.connectAndStartBridge(discoveredConnectPort) else pairRes
+                        bridgeBusy = false
+                        bridgeStatusMessage = if (startRes.isSuccess) {
+                            "Pix Bridge CONNECTED (single-client shell UID, no separate Shizuku)!"
+                        } else {
+                            "Bridge failed: ${startRes.exceptionOrNull()?.message ?: "unknown error"}"
+                        }
+                        runOnUiThread {
+                            Toast.makeText(this@StartActivity, bridgeStatusMessage, Toast.LENGTH_LONG).show()
+                            render()
+                        }
                     }
                 }, params(top = 8))
-                addView(button("Copy 1-line computer ADB command", false) {
+                if (prefs.bridgePaired || PixAdbClient.hasPersistedIdentity(this@StartActivity)) {
+                    addView(button("Reconnect Pix Bridge (already paired)", false) {
+                        if (bridgeBusy) return@button
+                        bridgeBusy = true
+                        bridgeStatusMessage = "Connecting loopback ADB on 127.0.0.1…"
+                        render()
+                        bridgeWorker.execute {
+                            val res = PixAdbClient.getInstance(this@StartActivity).connectAndStartBridge(discoveredConnectPort)
+                            bridgeBusy = false
+                            bridgeStatusMessage = if (res.isSuccess) {
+                                "Pix Bridge CONNECTED!"
+                            } else {
+                                "Reconnect failed: ${res.exceptionOrNull()?.message ?: "check Wireless Debugging"}"
+                            }
+                            runOnUiThread {
+                                Toast.makeText(this@StartActivity, bridgeStatusMessage, Toast.LENGTH_LONG).show()
+                                render()
+                            }
+                        }
+                    }, params(top = 8))
+                }
+                addView(button("Copy 1-line computer ADB fallback", false) {
                     val cm = getSystemService(android.content.ClipboardManager::class.java)
                     cm.setPrimaryClip(android.content.ClipData.newPlainText("Pix ADB", PixBridge.COMPUTER_ADB_COMMAND))
                     Toast.makeText(this@StartActivity, "Copied ADB command", Toast.LENGTH_SHORT).show()
                 }, params(top = 8))
-                if (report.keystoreIdentityPresent) {
-                    addView(button("Revoke Pix Bridge Keystore key", false) {
-                        PixBridge.revokeKeystoreIdentity()
-                        Toast.makeText(this@StartActivity, "Bridge key revoked", Toast.LENGTH_SHORT).show()
-                        render()
+                if (report.keystoreIdentityPresent || prefs.bridgePaired) {
+                    addView(button("Revoke Pix Bridge pairing & delete keys", false) {
+                        bridgeWorker.execute {
+                            PixAdbClient.getInstance(this@StartActivity).revokeAndReset()
+                            bridgeStatusMessage = "Pairing revoked and all keys wiped."
+                            runOnUiThread {
+                                Toast.makeText(this@StartActivity, bridgeStatusMessage, Toast.LENGTH_SHORT).show()
+                                render()
+                            }
+                        }
                     }, params(top = 8))
                 }
             }

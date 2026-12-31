@@ -44,6 +44,7 @@ class Prefs(context: Context) {
     var articulatedHand by bool("articulatedHand", true)
     var guardianEnabled by bool("guardianEnabled", false)
     var mainSlot960x600 by bool("mainSlot960x600", true)
+    var bridgePaired by bool("bridgePaired", false)
 
     private fun bool(key: String, default: Boolean) = object : ReadWriteProperty<Prefs, Boolean> {
         override fun getValue(thisRef: Prefs, property: KProperty<*>) = store.getBoolean(key, default)

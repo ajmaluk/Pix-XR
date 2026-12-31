@@ -62,5 +62,9 @@ dependencies {
     implementation("com.google.ar:core:1.58.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    // Audited embedded ADB TLS 1.3 + SPAKE2 pairing (dual GPL-3.0-or-later OR Apache-2.0) + Conscrypt (Apache-2.0).
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
     testImplementation("junit:junit:4.13.2")
 }

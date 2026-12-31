@@ -86,20 +86,33 @@ object PixBridge {
     /** Strict port validation for Wireless Debugging localhost endpoints. */
     fun isValidPort(port: Int): Boolean = port in 1024..65535
 
+    /** Strict safe command builder for launching our own [PixBridgeServer] inside `app_process`. */
+    fun bridgeStartCommand(apkPath: String): String {
+        val clean = apkPath.trim()
+        require(SAFE_APK_PATH.matches(clean)) { "Unsafe APK path rejected: $clean" }
+        return "app_process -Djava.class.path=$clean /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &"
+    }
+
     /**
-     * Strict restricted command allowlist for Pix Bridge: permits ONLY starting the Shizuku /
-     * Pix virtual-display helper. Blocks shell chaining, redirection, uninstalls, settings writes,
-     * and arbitrary commands.
+     * Strict restricted command allowlist for Pix Bridge: permits ONLY starting our private
+     * [PixBridgeServer] or the fallback Shizuku starter script. Blocks shell chaining, redirection,
+     * uninstalls, settings writes, and arbitrary commands.
      */
     fun isAllowedBridgeCommand(cmd: String): Boolean {
         val trimmed = cmd.trim()
         if (trimmed.isEmpty()) return false
-        val forbidden = listOf(";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r", "rm ", "pm ", "settings ", "input ", "chmod ")
+        val forbidden = listOf(";", "&&", "||", "|", "`", "$(", "\n", "\r", "rm ", "pm ", "settings ", "input ", "chmod ")
         if (forbidden.any { it in trimmed }) return false
+        if (trimmed.matches(BRIDGE_SERVER_CMD_REGEX)) return true
+        if (">" in trimmed || "<" in trimmed) return false
         return trimmed == COMPUTER_ADB_COMMAND.removePrefix("adb shell ") ||
             trimmed.matches(Regex("^sh /data/app/[^ ]+/lib/arm64/libshizuku\\.so$")) ||
             trimmed.matches(Regex("^sh /sdcard/Android/data/moe\\.shizuku\\.privileged\\.api/start\\.sh$"))
     }
+
+    private val SAFE_APK_PATH = Regex("^/data/app/[A-Za-z0-9_./~=-]+\\.apk$")
+    private val BRIDGE_SERVER_CMD_REGEX =
+        Regex("^app_process -Djava\\.class\\.path=/data/app/[A-Za-z0-9_./~=-]+\\.apk /system/bin dev\\.kurucan\\.vision\\.PixBridgeServer </dev/null >/dev/null 2>&1 &\$")
 
     /** Checks readable platform states without crashing on OEM-restricted settings. */
     fun probe(context: Context): CapabilityReport {
@@ -113,15 +126,16 @@ object PixBridge {
             Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled") == 1
         }.getOrNull()
         val hasInternet = context.checkSelfPermission(android.Manifest.permission.INTERNET) == PackageManager.PERMISSION_GRANTED
+        val bridgeActive = PixBridgeSession.isConnected
         return CapabilityReport(
             shizukuInstalled = shizukuState != ShellClient.State.NOT_INSTALLED,
-            shizukuRunning = shizukuState == ShellClient.State.NO_PERMISSION || shizukuState == ShellClient.State.READY,
-            shizukuPermission = shizukuState == ShellClient.State.READY,
+            shizukuRunning = bridgeActive || shizukuState == ShellClient.State.NO_PERMISSION || shizukuState == ShellClient.State.READY,
+            shizukuPermission = bridgeActive || shizukuState == ShellClient.State.READY,
             arCoreStatus = arStatus,
             cameraPermission = camOk,
             developerOptionsEnabled = devEnabled,
             wirelessDebuggingEnabled = wifiAdbEnabled,
-            keystoreIdentityPresent = hasKeystoreIdentity(),
+            keystoreIdentityPresent = hasKeystoreIdentity() || PixAdbClient.hasPersistedIdentity(context),
             rootBinaryDetected = hasRootBinary(),
             hasInternetPermission = hasInternet,
         )
@@ -180,15 +194,15 @@ object PixBridge {
 
     /** Builds a recovery message matching the exact current capability state. */
     fun recoveryGuidance(report: CapabilityReport): String = when {
-        report.bridgeReady -> "Bridge ready via Shizuku. Only Pix virtual displays are accessed."
+        report.bridgeReady -> "Bridge ready (single-client shell UID). Only Pix virtual displays are accessed."
         !report.shizukuInstalled && report.rootBinaryDetected ->
-            "Shizuku not installed; root binary detected (fallback available manually). Install Shizuku for recommended non-root bridge."
+            "Pair Pix Bridge with your 6-digit Wireless Debugging code (no separate Shizuku needed). Root fallback also detected."
         !report.shizukuInstalled ->
-            "Install Shizuku once, or use the one-line computer ADB command below. Embedded loopback TLS+SPAKE2 pairing awaits explicit INTERNET + crypto gate approval."
+            "Enable Wireless Debugging, open Pair device with pairing code, enter the 6-digit code below (loopback 127.0.0.1 TLS 1.3 + SPAKE2)."
         !report.shizukuRunning ->
-            "After reboot, Wireless Debugging stops: open Shizuku -> Start via Wireless debugging (or run computer ADB command)."
+            "After reboot, Wireless Debugging stops: re-enable it and tap Reconnect Pix Bridge (or use Shizuku / computer ADB fallback)."
         !report.shizukuPermission ->
-            "Shizuku is running. Tap Grant permission so Pix (${Build.MODEL}) can open app windows."
+            "Shizuku fallback detected. Tap Grant permission, or pair Pix Bridge directly below."
         else -> "Check Developer options and Wireless debugging, then retry."
     }
 }

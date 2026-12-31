@@ -33,6 +33,10 @@ class PixBridgeTest {
     @Test fun commandAllowlistBlocksUnrestrictedShell() {
         assertTrue(PixBridge.isAllowedBridgeCommand("sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh"))
         assertTrue(PixBridge.isAllowedBridgeCommand("sh /data/app/~~abc/lib/arm64/libshizuku.so"))
+        val validServerCmd = PixBridge.bridgeStartCommand("/data/app/~~xyz/in.uthakkan.pix-1/base.apk")
+        assertTrue(PixBridge.isAllowedBridgeCommand(validServerCmd))
+        assertFalse(PixBridge.isAllowedBridgeCommand("$validServerCmd; id"))
+        assertFalse(PixBridge.isAllowedBridgeCommand("app_process -Djava.class.path=/tmp/evil.apk /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &"))
         assertFalse(PixBridge.isAllowedBridgeCommand("sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh; rm -rf /"))
         assertFalse(PixBridge.isAllowedBridgeCommand("pm uninstall com.example.app"))
         assertFalse(PixBridge.isAllowedBridgeCommand("settings put global adb_enabled 0"))
@@ -49,6 +53,6 @@ class PixBridgeTest {
         assertTrue(PixBridge.recoveryGuidance(rebooted).contains("reboot"))
 
         val fresh = ready.copy(shizukuInstalled = false, shizukuRunning = false, shizukuPermission = false)
-        assertTrue(PixBridge.recoveryGuidance(fresh).contains("TLS+SPAKE2"))
+        assertTrue(PixBridge.recoveryGuidance(fresh).contains("TLS 1.3 + SPAKE2"))
     }
 }

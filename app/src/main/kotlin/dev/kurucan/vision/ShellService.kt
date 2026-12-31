@@ -28,7 +28,18 @@ import kotlin.system.exitProcess
  * dies, Shizuku kills this process too, and the system cleans up the virtual displays on its own.
  */
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi")
-class ShellService(base: Context) : IShellService.Stub() {
+class ShellService(base: Context, private val allowedClientUid: Int) : IShellService.Stub() {
+    /** Secondary constructor kept for Shizuku reflection compatibility. */
+    constructor(base: Context) : this(base, -1)
+
+    private fun enforceClientUid() {
+        if (allowedClientUid <= 0) return
+        val caller = android.os.Binder.getCallingUid()
+        if (caller != allowedClientUid && caller != Process.myUid()) {
+            Log.w(TAG, "Rejected unauthorized caller uid=$caller (expected $allowedClientUid)")
+            throw SecurityException("Pix Bridge accepts only its single owning client")
+        }
+    }
 
     private val context = ShellContext(base)
     private val displays = ConcurrentHashMap<Int, VirtualDisplay>()
@@ -40,11 +51,13 @@ class ShellService(base: Context) : IShellService.Stub() {
     private val setDisplayId = InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
 
     override fun destroy() {
+        enforceClientUid()
         displays.values.forEach { it.release() }
         exitProcess(0)
     }
 
     override fun createDisplay(name: String, width: Int, height: Int, dpi: Int, surface: Surface?): Int {
+        enforceClientUid()
         val manager = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
             .apply { isAccessible = true }
             .newInstance(context)
@@ -67,18 +80,22 @@ class ShellService(base: Context) : IShellService.Stub() {
     }
 
     override fun resizeDisplay(displayId: Int, width: Int, height: Int, dpi: Int) {
+        enforceClientUid()
         displays[displayId]?.resize(width, height, dpi)
     }
 
     override fun setSurface(displayId: Int, surface: Surface?) {
+        enforceClientUid()
         displays[displayId]?.surface = surface
     }
 
     override fun releaseDisplay(displayId: Int) {
+        enforceClientUid()
         displays.remove(displayId)?.release()
     }
 
     override fun launch(displayId: Int, component: String): String? {
+        enforceClientUid()
         if (!displays.containsKey(displayId)) return "Display closed"
         // Only a plain "package/activity" name is accepted, so nothing can be smuggled in as an extra `am` option.
         if (!COMPONENT.matches(component)) return "Invalid component"
@@ -96,21 +113,25 @@ class ShellService(base: Context) : IShellService.Stub() {
         return output.lineSequence().firstOrNull { it.startsWith("Error") || "Exception" in it }
     }
 
-    override fun hasContent(displayId: Int): Int = if (!displays.containsKey(displayId)) -1 else try {
-        val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
-        val tasks = atm.javaClass
-            .getMethod("getAllRootTaskInfosOnDisplay", Int::class.javaPrimitiveType)
-            .invoke(atm, displayId) as List<*>
-        val used = tasks.any { task ->
-            Class.forName("android.app.TaskInfo").getField("topActivity").get(task) != null
+    override fun hasContent(displayId: Int): Int {
+        enforceClientUid()
+        return if (!displays.containsKey(displayId)) -1 else try {
+            val atm = Class.forName("android.app.ActivityTaskManager").getMethod("getService").invoke(null)!!
+            val tasks = atm.javaClass
+                .getMethod("getAllRootTaskInfosOnDisplay", Int::class.javaPrimitiveType)
+                .invoke(atm, displayId) as List<*>
+            val used = tasks.any { task ->
+                Class.forName("android.app.TaskInfo").getField("topActivity").get(task) != null
+            }
+            if (used) 1 else 0
+        } catch (e: Exception) {
+            Log.w(TAG, "hasContent", e)
+            -1
         }
-        if (used) 1 else 0
-    } catch (e: Exception) {
-        Log.w(TAG, "hasContent", e)
-        -1
     }
 
     override fun touch(displayId: Int, action: Int, x: Float, y: Float, downTime: Long) {
+        enforceClientUid()
         val props = MotionEvent.PointerProperties().apply {
             id = 0
             toolType = MotionEvent.TOOL_TYPE_FINGER
@@ -130,6 +151,7 @@ class ShellService(base: Context) : IShellService.Stub() {
     }
 
     override fun scroll(displayId: Int, x: Float, y: Float, h: Float, v: Float) {
+        enforceClientUid()
         val now = SystemClock.uptimeMillis()
         val props = MotionEvent.PointerProperties().apply {
             id = 0
@@ -150,6 +172,7 @@ class ShellService(base: Context) : IShellService.Stub() {
     }
 
     override fun key(displayId: Int, action: Int, keyCode: Int, metaState: Int) {
+        enforceClientUid()
         val now = SystemClock.uptimeMillis()
         send(
             KeyEvent(
@@ -162,6 +185,7 @@ class ShellService(base: Context) : IShellService.Stub() {
 
     @Suppress("DEPRECATION")
     override fun text(displayId: Int, chars: String?) {
+        enforceClientUid()
         if (chars.isNullOrEmpty() || !displays.containsKey(displayId)) return
         // Single-character ASCII letters/digits map cleanly to KeyEvents via virtual keyboard;
         // Unicode scripts (e.g. Malayalam) use ACTION_MULTIPLE KeyEvent scoped strictly to this virtual display.

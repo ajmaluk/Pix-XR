@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Block all cleartext HTTP and withhold default public CA trust anchors for Android HTTP/TLS APIs.
+        NOTE: network_security_config does NOT block raw TCP sockets at the kernel level; PixAdbClient
+        additionally enforces strict loopback-only hosts (127.0.0.1 / ::1 / localhost) in code before
+        opening any socket.
+    -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors />
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
