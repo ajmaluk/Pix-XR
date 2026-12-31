@@ -159,7 +159,7 @@ class StartActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (pendingAutoPairAfterEnable && PixPairingAccessibilityService.isEnabled(this)) {
+        if (pendingAutoPairAfterEnable && AutoPairHelper.isEnabled(this)) {
             pendingAutoPairAfterEnable = false
             startAutoPairNow()
             return
@@ -472,23 +472,25 @@ class StartActivity : ComponentActivity() {
             }
 
             else -> {
-                val a11yEnabled = PixPairingAccessibilityService.isEnabled(this)
+                val a11yEnabled = AutoPairHelper.isAvailable && AutoPairHelper.isEnabled(this)
                 card {
                     addView(stepChip("1", "Tap Pair Pix Bridge below"))
                     addView(stepChip("2", "Tap 'Pair device with pairing code'"))
                     addView(stepChip("3", if (a11yEnabled) "Auto-Pair reads dialog & connects" else "Enter 6 digits in the Pix notification"))
                 }
 
-                // Optional consented Accessibility Auto-Pair (falls back to notification if One UI blocks).
-                bodyContainer.addView(
-                    button(
-                        if (a11yEnabled) "Auto-Pair Now (Accessibility)" else "Auto-Pair (Accessibility, optional)",
-                        false,
-                    ) {
-                        if (a11yEnabled) startAutoPairNow() else showAutoPairConsentDialog()
-                    },
-                    params(bottom = 10),
-                )
+                // Optional consented Accessibility Auto-Pair (present ONLY in autopair flavor).
+                if (AutoPairHelper.isAvailable) {
+                    bodyContainer.addView(
+                        button(
+                            if (a11yEnabled) "Auto-Pair Now (Accessibility)" else "Auto-Pair (Accessibility, optional)",
+                            false,
+                        ) {
+                            if (a11yEnabled) startAutoPairNow() else showAutoPairConsentDialog()
+                        },
+                        params(bottom = 10),
+                    )
+                }
 
                 // Split-screen / direct 6-digit code entry (NO port field; auto-submits on 6th digit).
                 val clipCode = readClipboardSixDigitCode()
@@ -646,7 +648,7 @@ class StartActivity : ComponentActivity() {
     }
 
     private fun maybeAddDisableAccessibilityReminder() {
-        if (!PixPairingAccessibilityService.isEnabled(this)) return
+        if (!AutoPairHelper.isAvailable || !AutoPairHelper.isEnabled(this)) return
         card {
             addView(label("Turn off Auto-Pair helper", 15.5f, 700))
             addView(label("Pairing is done. Disable Accessibility helper for privacy.", 13f, 400, 0.82f).apply {

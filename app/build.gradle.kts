@@ -40,6 +40,19 @@ android {
         }
     }
     buildFeatures { aidl = true; buildConfig = true }
+    flavorDimensions += "pairing"
+    productFlavors {
+        create("standard") {
+            dimension = "pairing"
+            isDefault = true
+            buildConfigField("boolean", "HAS_AUTO_PAIR", "false")
+        }
+        create("autopair") {
+            dimension = "pairing"
+            versionNameSuffix = "-autopair"
+            buildConfigField("boolean", "HAS_AUTO_PAIR", "true")
+        }
+    }
     androidResources { noCompress += "task" }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

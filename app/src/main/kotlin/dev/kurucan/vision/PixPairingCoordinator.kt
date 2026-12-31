@@ -185,7 +185,7 @@ object PixPairingCoordinator {
     fun cancelPairing(context: Context) {
         val app = context.applicationContext
         disarmAutoPair()
-        PixPairingAccessibilityService.requestDisableSelf()
+        AutoPairHelper.requestDisableSelf()
         cancelNotification(app)
         stopDiscovery()
         if (!PixBridgeSession.isConnected) {
@@ -209,7 +209,7 @@ object PixPairingCoordinator {
             onSuccessFlag = { ok -> succeeded = ok },
             onDone = {
                 if (succeeded) {
-                    autoPairPromptDisable = PixPairingAccessibilityService.isEnabled(context)
+                    autoPairPromptDisable = AutoPairHelper.isEnabled(context)
                 }
                 onResult(succeeded)
             },
@@ -263,9 +263,9 @@ object PixPairingCoordinator {
 
                 connectStartAndVerify(app, client, fromPairing = true)
                 disarmAutoPair()
-                if (fromAccessibility || PixPairingAccessibilityService.isEnabled(app)) {
-                    PixPairingAccessibilityService.requestDisableSelf()
-                    autoPairPromptDisable = PixPairingAccessibilityService.isEnabled(app)
+                if (fromAccessibility || AutoPairHelper.isEnabled(app)) {
+                    AutoPairHelper.requestDisableSelf()
+                    autoPairPromptDisable = AutoPairHelper.isEnabled(app)
                 }
                 ok = true
             } catch (t: Throwable) {
