@@ -134,11 +134,11 @@ class DemoRecorder private constructor(
             var fd: android.os.ParcelFileDescriptor? = null
             val resolver = context.contentResolver
             return try {
-                val name = "vision-demo-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) + ".mp4"
+                val name = "pix-demo-" + java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) + ".mp4"
                 val values = android.content.ContentValues().apply {
                     put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
                     put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Movies/Vision")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Movies/Pix")
                     put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 uri = resolver.insert(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: error("could not create file")
@@ -161,7 +161,7 @@ class DemoRecorder private constructor(
                 val surface = EGL14.eglCreateWindowSurface(display, config, input, intArrayOf(EGL14.EGL_NONE), 0)
                 if (surface == null || surface == EGL14.EGL_NO_SURFACE) error("could not create encoder surface: ${EGL14.eglGetError()}")
                 val muxer = MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                Log.i("Vision", "demo: started Movies/Vision/$name")
+                Log.i("Pix", "demo: started Movies/Pix/$name")
                 DemoRecorder(context.applicationContext, uri, fd, name, codec, input, muxer, surface)
             } catch (e: Exception) {
                 Log.e("Vision", "could not start demo recording", e)

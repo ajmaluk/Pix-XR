@@ -167,7 +167,7 @@ class CameraFeed(
                         ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER),
                     ).build(),
             )
-            .setTargetRotation(activity.display.rotation)
+            .setTargetRotation(runCatching { activity.display?.rotation ?: android.view.Surface.ROTATION_90 }.getOrDefault(android.view.Surface.ROTATION_90))
             .build()
         this.analysis = analysis
         analysis.setAnalyzer(worker) { image ->

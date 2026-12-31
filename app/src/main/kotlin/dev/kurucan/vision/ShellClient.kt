@@ -65,11 +65,11 @@ class ShellClient(
     companion object {
         const val SHIZUKU = "moe.shizuku.privileged.api"
 
-        fun isReady() = Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        fun isReady() = runCatching { Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
 
         fun state(context: Context): State = when {
-            Shizuku.pingBinder() ->
-                if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) State.READY else State.NO_PERMISSION
+            runCatching { Shizuku.pingBinder() }.getOrDefault(false) ->
+                if (runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)) State.READY else State.NO_PERMISSION
             runCatching { context.packageManager.getPackageInfo(SHIZUKU, 0) }.isSuccess -> State.NOT_RUNNING
             else -> State.NOT_INSTALLED
         }

@@ -83,94 +83,123 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        prefs = Prefs(this)
-        val dm = resources.displayMetrics
-        deviceProfile = DeviceProfile.createInitial(this, prefs, dm.widthPixels, dm.heightPixels, 60f)
-        Log.i("Vision", "profile: ${deviceProfile.summary()}")
-        stereo = prefs.stereo
-        head = HeadTracker(this)
-        audio = getSystemService(AudioManager::class.java)
-        volumeControlStream = AudioManager.STREAM_MUSIC
-        shell = ShellClient(this, onReady = { post { it.onShellReady() } }) {
-            pinch.reset()
-            post {
-                it.cancelInteraction("service_disconnected")
-                it.closeAll()
-                it.toast("Lost connection to Shizuku")
+        Log.i("Pix", "VrActivity.onCreate pkg=$packageName sdk=${android.os.Build.VERSION.SDK_INT}")
+        try {
+            prefs = Prefs(this)
+            val dm = resources.displayMetrics
+            deviceProfile = runCatching {
+                DeviceProfile.createInitial(this, prefs, dm.widthPixels, dm.heightPixels, 60f)
+            }.getOrElse { t ->
+                Log.e("Pix", "DeviceProfile init fallback", t)
+                DeviceProfile(
+                    manufacturer = android.os.Build.MANUFACTURER ?: "unknown",
+                    model = android.os.Build.MODEL ?: "unknown",
+                    androidSdk = android.os.Build.VERSION.SDK_INT,
+                    camera = DeviceProfile.fallbackIntrinsics(),
+                    cameraToHead = DeviceProfile.CameraExtrinsic(),
+                    eye = DeviceProfile.EyeProfile(prefs.ipdMm, prefs.lensMm, prefs.distortion),
+                    displayLens = DeviceProfile.DisplayLensProfile(
+                        dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1),
+                        400f, 400f, 0.15f, 0.07f, 60f,
+                    ),
+                    createdAtMs = System.currentTimeMillis(),
+                    updatedAtMs = System.currentTimeMillis(),
+                    cameraIntrinsicsUpdatedAtMs = System.currentTimeMillis(),
+                )
             }
-        }
-        shell.bind()
-        room = Room(this)
-        // Fixed 60 Hz (lower frame rate rather than resolution: less heat), not lowered when hot. Only this window's preference; system settings are untouched.
-        window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
-        thermal = ThermalGuard(this, ::onHeat)
-        pinch = PinchDetector(pinchSink)
-        camera = CameraFeed(
-            activity = this,
-            pinch = pinch,
-            onFrame = { },
-            onError = { m ->
+            Log.i("Pix", "profile: ${deviceProfile.summary()}")
+            stereo = prefs.stereo
+            head = HeadTracker(this)
+            audio = getSystemService(AudioManager::class.java)
+            volumeControlStream = AudioManager.STREAM_MUSIC
+            shell = ShellClient(this, onReady = { post { it.onShellReady() } }) {
                 pinch.reset()
                 post {
-                    it.cancelInteraction("camera_error")
-                    it.toast(m)
+                    it.cancelInteraction("service_disconnected")
+                    it.closeAll()
+                    it.toast("Lost connection to Shizuku")
                 }
-            },
-            onHandCapturePose = { pose, timeNs, valid ->
-                post { it.setHandCapturePose(pose, timeNs, valid) }
-            },
-            lookupPoseAt = { captureTimeNs, outPose ->
-                val status = head.capturePoseMatrix(captureTimeNs, HeadPoseBuffer.TimestampDomain.ELAPSED_REALTIME_NANOS, rotation, outPose)
-                status == HeadPoseBuffer.LookupStatus.EXACT ||
-                    status == HeadPoseBuffer.LookupStatus.INTERPOLATED ||
-                    status == HeadPoseBuffer.LookupStatus.CLAMPED_RECENT
-            },
-            onSecondaryHand = { tips, close, depth, pinched ->
-                post { it.secondaryHandUpdate(tips, close, depth, pinched) }
-            },
-        ).also { it.cameraIntrinsics = deviceProfile.camera }
+            }
+            runCatching { shell.bind() }.onFailure { Log.w("Pix", "shell bind", it) }
+            room = Room(this)
+            // Fixed 60 Hz (lower frame rate rather than resolution: less heat), not lowered when hot. Only this window's preference; system settings are untouched.
+            window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
+            thermal = ThermalGuard(this, ::onHeat)
+            pinch = PinchDetector(pinchSink)
+            camera = CameraFeed(
+                activity = this,
+                pinch = pinch,
+                onFrame = { },
+                onError = { m ->
+                    pinch.reset()
+                    post {
+                        it.cancelInteraction("camera_error")
+                        it.toast(m)
+                    }
+                },
+                onHandCapturePose = { pose, timeNs, valid ->
+                    post { it.setHandCapturePose(pose, timeNs, valid) }
+                },
+                lookupPoseAt = { captureTimeNs, outPose ->
+                    val status = head.capturePoseMatrix(captureTimeNs, HeadPoseBuffer.TimestampDomain.ELAPSED_REALTIME_NANOS, rotation, outPose)
+                    status == HeadPoseBuffer.LookupStatus.EXACT ||
+                        status == HeadPoseBuffer.LookupStatus.INTERPOLATED ||
+                        status == HeadPoseBuffer.LookupStatus.CLAMPED_RECENT
+                },
+                onSecondaryHand = { tips, close, depth, pinched ->
+                    post { it.secondaryHandUpdate(tips, close, depth, pinched) }
+                },
+            ).also { it.cameraIntrinsics = deviceProfile.camera }
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        view = GLSurfaceView(this).apply {
-            setEGLContextClientVersion(3)
-            // RGBA and "recordable" so the demo video encoder can be fed with the same config (it rejects formats without alpha).
-            setEGLConfigChooser(RecordableConfigChooser)
-            preserveEGLContextOnPause = true
-            setRenderer(this@VrActivity)
-        }
-        setContentView(view)
-        hideBars()
-        rotation = display.rotation
-        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, main)
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (scene == null) exit() else post { it.onBack() }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            view = GLSurfaceView(this).apply {
+                setEGLContextClientVersion(3)
+                // RGBA and "recordable" so the demo video encoder can be fed with the same config (it rejects formats without alpha).
+                setEGLConfigChooser(RecordableConfigChooser)
+                preserveEGLContextOnPause = true
+                setRenderer(this@VrActivity)
             }
-        })
-        io.execute {
-            apps = AppRepository.load(this)
-            post { it.setApps(apps) }
-        }
-        if (prefs.room && cameraAllowed()) {
-            roomPending = true
+            setContentView(view)
+            hideBars()
+            rotation = runCatching { display?.rotation ?: Surface.ROTATION_90 }.getOrDefault(Surface.ROTATION_90)
+            getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, main)
+            onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (scene == null) exit() else post { it.onBack() }
+                }
+            })
             io.execute {
-                val ok = room.open()
-                runOnUiThread {
-                    roomPending = false
-                    roomOpened = ok
-                    if (!ok) post { it.toast("Room scanning isn't available on this phone") }
-                    applyCamera()
+                apps = runCatching { AppRepository.load(this) }.getOrElse {
+                    Log.w("Pix", "app repo load", it)
+                    emptyList()
+                }
+                post { it.setApps(apps) }
+            }
+            if (prefs.room && cameraAllowed()) {
+                roomPending = true
+                io.execute {
+                    val ok = runCatching { room.open() }.getOrDefault(false)
+                    runOnUiThread {
+                        roomPending = false
+                        roomOpened = ok
+                        if (!ok) post { it.toast("Room scanning isn't available on this phone") }
+                        applyCamera()
+                    }
                 }
             }
+            io.scheduleWithFixedDelay(::watchWindows, 1, 1, TimeUnit.SECONDS)
+        } catch (t: Throwable) {
+            Log.e("Pix", "VrActivity.onCreate failed", t)
+            Toast.makeText(this, "Pix startup failed: ${t.javaClass.simpleName}: ${t.message}", Toast.LENGTH_LONG).show()
+            finish()
         }
-        io.scheduleWithFixedDelay(::watchWindows, 1, 1, TimeUnit.SECONDS)
     }
 
     override fun onStart() {
         super.onStart()
         started = true
-        head.start()
-        thermal.start()
+        runCatching { head.start() }.onFailure { Log.w("Pix", "head start", it) }
+        runCatching { thermal.start() }.onFailure { Log.w("Pix", "thermal start", it) }
         view.onResume()
         applyCamera()
         // Reattach app displays that were stopped while in the background.
@@ -359,7 +388,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             if (window.closed) return@execute
             val error = try {
                 val service = shell.service ?: error("Shizuku is not connected")
-                window.displayId = service.createDisplay("Vision: ${window.app.label}", w, h, AppWindow.DPI, window.surface)
+                window.displayId = service.createDisplay("Pix: ${window.app.label}", w, h, AppWindow.DPI, window.surface)
                 service.launch(window.displayId, window.app.component)
             } catch (e: Exception) {
                 Log.e("Vision", "window", e)

@@ -14,7 +14,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dev.kurucan.vision"
+        applicationId = "in.uthakkan.pix"
         minSdk = 33 // Reliable virtual displays with shell privileges arrived in Android 13.
         targetSdk = 35
         versionCode = 25

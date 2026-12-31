@@ -69,6 +69,7 @@ class StartActivity : ComponentActivity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        android.util.Log.i("Pix", "StartActivity.onCreate pkg=$packageName sdk=${android.os.Build.VERSION.SDK_INT}")
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         prefs = Prefs(this)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -82,9 +83,12 @@ class StartActivity : ComponentActivity() {
                 insets
             }
         })
-        Shizuku.addBinderReceivedListenerSticky(binderReady)
-        Shizuku.addBinderDeadListener(binderDead)
-        Shizuku.addRequestPermissionResultListener(permission)
+        runCatching { Shizuku.addBinderReceivedListenerSticky(binderReady) }
+            .onFailure { android.util.Log.w("Pix", "Shizuku binder listener", it) }
+        runCatching { Shizuku.addBinderDeadListener(binderDead) }
+            .onFailure { android.util.Log.w("Pix", "Shizuku dead listener", it) }
+        runCatching { Shizuku.addRequestPermissionResultListener(permission) }
+            .onFailure { android.util.Log.w("Pix", "Shizuku perm listener", it) }
     }
 
     override fun onResume() {
@@ -93,19 +97,33 @@ class StartActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        Shizuku.removeBinderReceivedListener(binderReady)
-        Shizuku.removeBinderDeadListener(binderDead)
-        Shizuku.removeRequestPermissionResultListener(permission)
+        runCatching { Shizuku.removeBinderReceivedListener(binderReady) }
+        runCatching { Shizuku.removeBinderDeadListener(binderDead) }
+        runCatching { Shizuku.removeRequestPermissionResultListener(permission) }
         super.onDestroy()
     }
 
     private fun render() {
         list.removeAllViews()
-        list.addView(label("Vision", 38f, 700))
+        try {
+            renderContent()
+        } catch (t: Throwable) {
+            android.util.Log.e("Pix", "StartActivity render failed", t)
+            list.removeAllViews()
+            list.addView(label("Pix", 38f, 700))
+            list.addView(label("Startup fallback — an error occurred while loading controls:", 16f, 600, 0.9f).apply { setPadding(0, dp(12), 0, dp(6)) })
+            list.addView(label("${t.javaClass.simpleName}: ${t.message ?: "unknown"}", 14f, 400, 0.85f).apply { setPadding(0, 0, 0, dp(16)) })
+            list.addView(button("Try starting VR anyway", true) { enter(true) }, params(top = 10))
+            list.addView(button("Try without a headset", false) { enter(false) }, params(top = 10))
+        }
+    }
+
+    private fun renderContent() {
+        list.addView(label("Pix", 38f, 700))
         list.addView(label("Put your phone in a headset and your apps open all around you.", 16f, 400, 0.75f).apply { setPadding(0, dp(6), 0, dp(24)) })
 
         card {
-            val state = ShellClient.state(this@StartActivity)
+            val state = runCatching { ShellClient.state(this@StartActivity) }.getOrDefault(ShellClient.State.NOT_RUNNING)
             addView(label("App windows", 18f, 650))
             val (message, action) = when (state) {
                 ShellClient.State.NOT_INSTALLED -> "Opening apps inside VR requires the free Shizuku app. No root needed." to "Install Shizuku"
@@ -138,7 +156,7 @@ class StartActivity : ComponentActivity() {
             addView(label("Demo video", 18f, 650))
             addView(label(
                 "When on, the headset view is recorded as a flat, sharp 1080p video for the whole VR session (no audio). " +
-                    "It is saved to Movies/Vision in your gallery when you leave VR. The phone runs a little warmer while recording.",
+                    "It is saved to Movies/Pix in your gallery when you leave VR. The phone runs a little warmer while recording.",
                 15f, 400, 0.8f,
             ).apply { setPadding(0, dp(6), 0, dp(6)) })
             addView(toggle("Record demo video", prefs.demo) { prefs.demo = it })

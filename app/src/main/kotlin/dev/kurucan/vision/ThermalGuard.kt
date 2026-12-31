@@ -28,8 +28,12 @@ class ThermalGuard(private val context: Context, private val onChange: (Level) -
     fun start() {
         status = runCatching { power.currentThermalStatus }.getOrDefault(-1)
         refreshHeadroom()
-        power.addThermalStatusListener(context.mainExecutor, listener)
-        context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let(::readBattery)
+        runCatching { power.addThermalStatusListener(context.mainExecutor, listener) }
+            .onFailure { android.util.Log.w("Pix", "thermal listener unavailable", it) }
+        runCatching {
+            context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED), Context.RECEIVER_NOT_EXPORTED)
+                ?.let(::readBattery)
+        }.onFailure { android.util.Log.w("Pix", "battery receiver unavailable", it) }
     }
 
     fun stop() {
