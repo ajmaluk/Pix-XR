@@ -56,7 +56,7 @@ class Target(val width: Int, val height: Int, mipmaps: Boolean = false, repeat: 
         glBindFramebuffer(GL_FRAMEBUFFER, fbo)
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0)
         val status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
-        if (status != GL_FRAMEBUFFER_COMPLETE) Log.e("Vision", "incomplete FBO: $status")
+        if (status != GL_FRAMEBUFFER_COMPLETE) Log.e("Pix", "incomplete FBO: $status")
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
     }
 

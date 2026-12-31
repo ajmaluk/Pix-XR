@@ -190,12 +190,27 @@ class PixAdbClient private constructor(private val appContext: Context) : AbsAdb
 
     /** Discovers the local _adb-tls-connect._tcp port (or uses [explicitPort]), connects over 127.0.0.1, and starts [PixBridgeServer]. */
     fun connectAndStartBridge(explicitPort: Int? = null, timeoutMs: Long = 8000L): Result<Unit> = runCatching {
-        val port = explicitPort ?: discoverLocalPort(AdbMdns.SERVICE_TYPE_TLS_CONNECT, timeoutMs)
+        var port = explicitPort ?: discoverLocalPort(AdbMdns.SERVICE_TYPE_TLS_CONNECT, timeoutMs)
             ?: error("Wireless Debugging port not found. Ensure Wireless Debugging is turned ON.")
         requireLoopback(LOOPBACK, port)
         Log.i("Pix", "Connecting loopback TLS 1.3 ADB on $LOOPBACK:$port")
-        val connected = if (isConnected) true else connect(LOOPBACK, port)
-        if (!connected) error("ADB loopback connection refused on port $port (re-pair if revoked)")
+        var connectErr: Throwable? = null
+        var connected = if (isConnected) true else runCatching { connect(LOOPBACK, port) }
+            .onFailure { connectErr = it }.getOrDefault(false)
+        if (!connected && explicitPort != null) {
+            // Pairing dialog dismissal sometimes rotates/delays the connect port; re-discover once.
+            val retryPort = discoverLocalPort(AdbMdns.SERVICE_TYPE_TLS_CONNECT, timeoutMs)
+            if (retryPort != null && retryPort != explicitPort) {
+                port = retryPort
+                requireLoopback(LOOPBACK, port)
+                connected = runCatching { connect(LOOPBACK, port) }
+                    .onFailure { connectErr = it }.getOrDefault(false)
+            }
+        }
+        if (!connected) {
+            val detail = connectErr?.let { " (${it.javaClass.simpleName}: ${it.message})" }.orEmpty()
+            error("ADB loopback connection refused on port $port$detail (re-pair if revoked)")
+        }
         val cmd = PixBridge.bridgeStartCommand(appContext.applicationInfo.sourceDir)
         check(PixBridge.isAllowedBridgeCommand(cmd)) { "Bridge command failed allowlist check" }
         val attached = CountDownLatch(1)
@@ -204,9 +219,8 @@ class PixAdbClient private constructor(private val appContext: Context) : AbsAdb
         try {
             if (!PixBridgeSession.isConnected) {
                 openStream("shell:$cmd").use { stream ->
-                    // Give adbd a brief moment to fork app_process cleanly before closing shell stream.
                     runCatching { stream.flush() }
-                    Thread.sleep(300L)
+                    Thread.sleep(400L)
                 }
             } else {
                 attached.countDown()
@@ -226,7 +240,7 @@ class PixAdbClient private constructor(private val appContext: Context) : AbsAdb
         val foundPort = java.util.concurrent.atomic.AtomicReference<Int?>(null)
         val mdns = AdbMdns(appContext, serviceType) { address: InetAddress?, port: Int ->
             val host = address?.hostAddress.orEmpty()
-            val isLocal = address == null || address.isLoopbackAddress || address.isSiteLocalAddress || PixBridge.isAllowedLoopbackHost(host)
+            val isLocal = address == null || isOwnDeviceAddress(address) || PixBridge.isAllowedLoopbackHost(host)
             if (isLocal && PixBridge.isValidPort(port)) {
                 foundPort.set(port)
                 latch.countDown()
@@ -242,6 +256,15 @@ class PixAdbClient private constructor(private val appContext: Context) : AbsAdb
         } finally {
             runCatching { mdns.stop() }
         }
+    }
+
+    private fun isOwnDeviceAddress(address: InetAddress): Boolean {
+        if (address.isLoopbackAddress) return true
+        val ownAddrs = runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .flatMap { it.inetAddresses.toList() }
+        }.getOrNull() ?: return address.isSiteLocalAddress
+        return ownAddrs.any { it.hostAddress == address.hostAddress }
     }
 
     /** Revokes pairing credentials, wipes Keystore + encrypted key + cert, disconnects, and stops server. */

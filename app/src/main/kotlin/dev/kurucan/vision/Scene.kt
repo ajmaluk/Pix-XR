@@ -182,6 +182,11 @@ class Scene(
     private val dwellRay = FloatArray(3)
     private var dwellSpent = false
 
+    private val skelA = FloatArray(3)
+    private val skelB = FloatArray(3)
+    private val gridBaseM = FloatArray(16)
+    private val gridTmpM = FloatArray(16)
+    private var lastReleaseWasEmptySpace = false
     private val tmp = FloatArray(3)
     private val model = FloatArray(16)
     private val headInv = FloatArray(16)
@@ -1632,18 +1637,17 @@ class Scene(
                 backup.window.worldLocked = true
             }
         }
-        if (reason.isNotEmpty()) android.util.Log.d("Vision", "cancelInteraction: $reason")
+        if (reason.isNotEmpty()) android.util.Log.d("Pix", "cancelInteraction: $reason")
     }
 
     fun handRelease() {
         if (!handPressed) return
+        val wasEmpty = lastReleaseWasEmptySpace
         val cleanClick = release(activePinchSource)
-        if (cleanClick) {
-            if (doublePinch.onPinchClick(SystemClock.uptimeMillis()) && windows.isNotEmpty() && !homeVisible) {
-                summonFocused()
-            }
-            handPressed = false
-            gazeStart = null
+        handPressed = false
+        gazeStart = null
+        if (cleanClick && wasEmpty && doublePinch.onPinchClick(SystemClock.uptimeMillis()) && windows.isNotEmpty() && !homeVisible) {
+            summonFocused()
         }
     }
 
@@ -1787,7 +1791,9 @@ class Scene(
         val p = pressed
         pressed = null
         grabBackup = null
-        val e = p?.element ?: return true
+        val e = p?.element
+        lastReleaseWasEmptySpace = e == null
+        if (e == null) return true
         if (e.window != null) e.window!!.touchUp()
         else if (e.grab && grabController.active) {
             windows.firstOrNull { it.panel === p.panel }?.let { w ->
@@ -2009,21 +2015,20 @@ class Scene(
         glUniform1f(quad["uRadius"], 0.004f)
         glUniform4f(quad["uColor"], 0.35f, 0.92f, 1.0f, 0.85f)
         val dist = 2.0f
-        Matrix.setIdentityM(model, 0)
-        Matrix.translateM(model, 0, eye[0], eye[1], eye[2])
-        Matrix.multiplyMM(model, 0, model.copyOf(), 0, head, 0)
-        Matrix.translateM(model, 0, 0f, 0f, -dist)
-        val baseM = model.copyOf()
+        Matrix.setIdentityM(gridTmpM, 0)
+        Matrix.translateM(gridTmpM, 0, eye[0], eye[1], eye[2])
+        Matrix.multiplyMM(gridBaseM, 0, gridTmpM, 0, head, 0)
+        Matrix.translateM(gridBaseM, 0, 0f, 0f, -dist)
         for (i in -3..3) {
             val offset = i * 0.28f
             val thick = if (i == 0) 0.012f else 0.006f
             // Vertical bar
-            Matrix.translateM(model, 0, baseM, 0, offset, 0f, 0f)
+            Matrix.translateM(model, 0, gridBaseM, 0, offset, 0f, 0f)
             glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
             glUniform2f(quad["uSize"], thick, 1.68f)
             drawUnit()
             // Horizontal bar
-            Matrix.translateM(model, 0, baseM, 0, 0f, offset, 0f)
+            Matrix.translateM(model, 0, gridBaseM, 0, 0f, offset, 0f)
             glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
             glUniform2f(quad["uSize"], 1.68f, thick)
             drawUnit()
@@ -2110,8 +2115,6 @@ class Scene(
     /** Renders MediaPipe's 21-landmark articulated bone overlay when thermal headroom allows. */
     private fun drawHandSkeleton(depth: Float) {
         val t = if (environment.realWorld) 20f else depth
-        val a = FloatArray(3)
-        val b = FloatArray(3)
         quad.use()
         glUniform1i(quad["uMode"], Shaders.SOLID)
         glUniform1f(quad["uPad"], 0.002f)
@@ -2119,10 +2122,10 @@ class Scene(
         glUniform1f(quad["uAlpha"], 0.72f)
         glUniform4f(quad["uColor"], 0.45f, 0.85f, 1.0f, 0.72f)
         for ((i0, i1) in HandSkeleton.BONES) {
-            toWorld(handJoints[i0 * 2], handJoints[i0 * 2 + 1], a)
-            toWorld(handJoints[i1 * 2], handJoints[i1 * 2 + 1], b)
-            val ax = eye[0] + a[0] * t; val ay = eye[1] + a[1] * t; val az = eye[2] + a[2] * t
-            val bx = eye[0] + b[0] * t; val by = eye[1] + b[1] * t; val bz = eye[2] + b[2] * t
+            toWorld(handJoints[i0 * 2], handJoints[i0 * 2 + 1], skelA)
+            toWorld(handJoints[i1 * 2], handJoints[i1 * 2 + 1], skelB)
+            val ax = eye[0] + skelA[0] * t; val ay = eye[1] + skelA[1] * t; val az = eye[2] + skelA[2] * t
+            val bx = eye[0] + skelB[0] * t; val by = eye[1] + skelB[1] * t; val bz = eye[2] + skelB[2] * t
             val vx = bx - ax; val vy = by - ay; val vz = bz - az
             val len = kotlin.math.sqrt(vx * vx + vy * vy + vz * vz)
             if (len < 1e-4f) continue
@@ -2132,7 +2135,7 @@ class Scene(
             Matrix.translateM(model, 0, (ax + bx) * 0.5f, (ay + by) * 0.5f, (az + bz) * 0.5f)
             Matrix.rotateM(model, 0, yawDeg, 0f, 1f, 0f)
             Matrix.rotateM(model, 0, pitchDeg, 1f, 0f, 0f)
-            Matrix.rotateM(model, 0, 90f, 1f, 0f, 0f)
+            Matrix.rotateM(model, 0, -90f, 1f, 0f, 0f)
             val w = t * 0.0055f
             glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
             glUniform2f(quad["uSize"], w, len)
@@ -2148,7 +2151,7 @@ class Scene(
         Matrix.translateM(model, 0, seg.midX, seg.midY, seg.midZ)
         Matrix.rotateM(model, 0, seg.yawDeg, 0f, 1f, 0f)
         Matrix.rotateM(model, 0, seg.pitchDeg, 1f, 0f, 0f)
-        Matrix.rotateM(model, 0, 90f, 1f, 0f, 0f)
+        Matrix.rotateM(model, 0, -90f, 1f, 0f, 0f)
         quad.use()
         glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
         glUniform1i(quad["uMode"], Shaders.SOLID)

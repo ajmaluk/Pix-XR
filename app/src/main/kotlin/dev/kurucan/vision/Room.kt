@@ -300,7 +300,7 @@ class Room(private val context: Context) {
     }
 
     companion object {
-        private const val TAG = "Vision"
+        private const val TAG = "Pix"
         const val MAX_DISTANCE = 12f
         private fun yaw(m: FloatArray) = atan2(m[8], m[10])
         private fun wrap(a: Float) = atan2(kotlin.math.sin(a), kotlin.math.cos(a))

@@ -36,6 +36,7 @@ class PixBridgeTest {
         val validServerCmd = PixBridge.bridgeStartCommand("/data/app/~~xyz/in.uthakkan.pix-1/base.apk")
         assertTrue(PixBridge.isAllowedBridgeCommand(validServerCmd))
         assertFalse(PixBridge.isAllowedBridgeCommand("$validServerCmd; id"))
+        assertFalse(PixBridge.isAllowedBridgeCommand("app_process -Djava.class.path=/data/app/../evil.apk /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &"))
         assertFalse(PixBridge.isAllowedBridgeCommand("app_process -Djava.class.path=/tmp/evil.apk /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &"))
         assertFalse(PixBridge.isAllowedBridgeCommand("sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh; rm -rf /"))
         assertFalse(PixBridge.isAllowedBridgeCommand("pm uninstall com.example.app"))

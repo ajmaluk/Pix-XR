@@ -45,9 +45,9 @@ class Environment(private val drawQuad: () -> Unit) {
 
     /** null if the driver doesn't support it: continue without the room view. */
     private val roomPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.ROOM_F) }
-        .onFailure { android.util.Log.e("Vision", "room painter", it) }.getOrNull()
+        .onFailure { android.util.Log.e("Pix", "room painter", it) }.getOrNull()
     private val livePainter = runCatching { Program(Shaders.LIVE_V, Shaders.LIVE_F) }
-        .onFailure { android.util.Log.e("Vision", "live painter", it) }.getOrNull()
+        .onFailure { android.util.Log.e("Pix", "live painter", it) }.getOrNull()
     private var liveTexture = 0
     private var roomPano: Target? = null
     private var roomFrames = 0

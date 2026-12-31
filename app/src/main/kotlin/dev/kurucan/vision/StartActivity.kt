@@ -47,8 +47,10 @@ class StartActivity : ComponentActivity() {
     @Volatile private var discoveredConnectPort: Int? = null
     @Volatile private var bridgeStatusMessage: String = ""
     @Volatile private var bridgeBusy = false
-    private var draftPairingPort = ""
-    private var draftPairingCode = ""
+    @Volatile private var draftPairingPort = ""
+    @Volatile private var draftPairingCode = ""
+    private var mdnsStatusView: TextView? = null
+    private var bridgePortInput: android.widget.EditText? = null
     private var pairingMdns: io.github.muntashirakon.adb.android.AdbMdns? = null
     private var connectMdns: io.github.muntashirakon.adb.android.AdbMdns? = null
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -127,6 +129,23 @@ class StartActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun updateMdnsUi() {
+        mdnsStatusView?.text = bridgeInfoText()
+        val p = discoveredPairingPort
+        if (p != null && draftPairingPort.isEmpty()) {
+            bridgePortInput?.let { et ->
+                if (!et.hasFocus()) et.setText(p.toString())
+            }
+        }
+    }
+
+    private fun bridgeInfoText(): String =
+        "Embedded Pix Bridge (TLS 1.3 + SPAKE2 on 127.0.0.1 — no separate Shizuku needed):\n" +
+            "Privacy: INTERNET permission is used strictly for loopback (127.0.0.1 / ::1) Android Wireless Debugging. " +
+            "No cloud, telemetry, or external traffic. Enforced in code + network_security_config.\n" +
+            "Detected ports — Pairing: ${discoveredPairingPort ?: "not open"} · Connect: ${discoveredConnectPort ?: "off"}\n" +
+            "Limits: pairing persistence & reboot recovery are NOT guaranteed on all One UI versions."
+
     private fun startBridgeDiscovery() {
         if (pairingMdns != null) return
         runCatching {
@@ -136,7 +155,7 @@ class StartActivity : ComponentActivity() {
             ) { _, port ->
                 if (PixBridge.isValidPort(port) && discoveredPairingPort != port) {
                     discoveredPairingPort = port
-                    runOnUiThread(::render)
+                    runOnUiThread(::updateMdnsUi)
                 }
             }.also { it.start() }
             connectMdns = io.github.muntashirakon.adb.android.AdbMdns(
@@ -145,7 +164,7 @@ class StartActivity : ComponentActivity() {
             ) { _, port ->
                 if (PixBridge.isValidPort(port) && discoveredConnectPort != port) {
                     discoveredConnectPort = port
-                    runOnUiThread(::render)
+                    runOnUiThread(::updateMdnsUi)
                 }
             }.also { it.start() }
         }.onFailure { android.util.Log.w("Pix", "mDNS discovery start failed", it) }
@@ -184,21 +203,20 @@ class StartActivity : ComponentActivity() {
                 val devTxt = when (report.developerOptionsEnabled) { true -> "ON"; false -> "OFF"; null -> "UNAVAIL" }
                 val wifiTxt = when (report.wirelessDebuggingEnabled) { true -> "ON"; false -> "OFF"; null -> "UNAVAIL" }
                 val ksTxt = if (report.keystoreIdentityPresent) "Keystore key OK" else "No key yet"
+                val bridgeActive = PixBridgeSession.isConnected
+                val backendTxt = when {
+                    bridgeActive -> "Pix Bridge: READY (no Shizuku)"
+                    report.shizukuPermission -> "Shizuku (fallback): READY"
+                    report.shizukuRunning -> "Shizuku (fallback): NEED PERMISSION"
+                    report.shizukuInstalled -> "Shizuku (fallback): STOPPED"
+                    else -> "Pix Bridge: NOT PAIRED"
+                }
                 addView(label(
-                    "Shizuku: ${if (report.bridgeReady) "READY" else if (report.shizukuRunning) "NEED PERMISSION" else if (report.shizukuInstalled) "STOPPED" else "NOT INSTALLED"} · " +
-                        "ARCore: ${report.arCoreStatus} · Cam: ${if (report.cameraPermission) "OK" else "NEEDED"}\n" +
+                    "$backendTxt · ARCore: ${report.arCoreStatus} · Cam: ${if (report.cameraPermission) "OK" else "NEEDED"}\n" +
                         "Dev Opts: $devTxt · Wireless Debug: $wifiTxt · $ksTxt · Internet perm: ${if (report.hasInternetPermission) "ON" else "OFF"}",
                     13f, 500, 0.85f,
                 ).apply { setPadding(0, dp(6), 0, dp(6)) })
                 addView(label(PixBridge.recoveryGuidance(report), 14f, 400, 0.82f))
-                val shizukuState = runCatching { ShellClient.state(this@StartActivity) }.getOrDefault(ShellClient.State.NOT_INSTALLED)
-                val shizukuAction = when (shizukuState) {
-                    ShellClient.State.NOT_INSTALLED -> "1. Install Shizuku (recommended fallback)"
-                    ShellClient.State.NOT_RUNNING -> "1. Open Shizuku (start Wireless Debug)"
-                    ShellClient.State.NO_PERMISSION -> "1. Grant Shizuku permission to Pix"
-                    ShellClient.State.READY -> null
-                }
-                if (shizukuAction != null) addView(button(shizukuAction, false) { resolve(shizukuState) }, params(top = 10))
                 addView(button("Open Developer Options", false) {
                     runCatching { startActivity(PixBridge.developerOptionsIntent()) }
                         .onFailure { Toast.makeText(this@StartActivity, "Enable Developer Options in Settings -> About phone", Toast.LENGTH_SHORT).show() }
@@ -207,14 +225,8 @@ class StartActivity : ComponentActivity() {
                     runCatching { startActivity(PixBridge.wirelessDebuggingIntent(this@StartActivity)) }
                         .onFailure { Toast.makeText(this@StartActivity, "Could not open Wireless Debugging", Toast.LENGTH_SHORT).show() }
                 }, params(top = 8))
-                addView(label(
-                    "Embedded Pix Bridge (TLS 1.3 + SPAKE2 on 127.0.0.1 — no separate Shizuku needed):\n" +
-                        "Privacy: INTERNET permission is used strictly for loopback (127.0.0.1 / ::1) Android Wireless Debugging. " +
-                        "No cloud, telemetry, or external traffic. Enforced in code + network_security_config.\n" +
-                        "Detected ports — Pairing: ${discoveredPairingPort ?: "not open"} · Connect: ${discoveredConnectPort ?: "off"}\n" +
-                        "Limits: pairing persistence & reboot recovery are NOT guaranteed on all One UI versions.",
-                    12.5f, 400, 0.80f,
-                ).apply { setPadding(0, dp(10), 0, dp(6)) })
+                mdnsStatusView = label(bridgeInfoText(), 12.5f, 400, 0.80f).apply { setPadding(0, dp(10), 0, dp(6)) }
+                addView(mdnsStatusView)
                 if (bridgeStatusMessage.isNotEmpty()) {
                     addView(label(bridgeStatusMessage, 13f, 600, 0.95f).apply { setPadding(0, dp(2), 0, dp(6)) })
                 }
@@ -232,6 +244,7 @@ class StartActivity : ComponentActivity() {
                         override fun afterTextChanged(s: android.text.Editable?) = Unit
                     })
                 }
+                bridgePortInput = portInput
                 val codeInput = android.widget.EditText(this@StartActivity).apply {
                     hint = "6-digit pairing code"
                     inputType = android.text.InputType.TYPE_CLASS_NUMBER
@@ -268,13 +281,18 @@ class StartActivity : ComponentActivity() {
                         val pairRes = client.pairLoopback(port, code)
                         val startRes = if (pairRes.isSuccess) client.connectAndStartBridge(discoveredConnectPort) else pairRes
                         bridgeBusy = false
-                        bridgeStatusMessage = if (startRes.isSuccess) {
+                        val msg = if (startRes.isSuccess) {
                             "Pix Bridge CONNECTED (single-client shell UID, no separate Shizuku)!"
                         } else {
                             "Bridge failed: ${startRes.exceptionOrNull()?.message ?: "unknown error"}"
                         }
+                        bridgeStatusMessage = msg
                         runOnUiThread {
-                            Toast.makeText(this@StartActivity, bridgeStatusMessage, Toast.LENGTH_LONG).show()
+                            if (startRes.isSuccess) {
+                                draftPairingCode = ""
+                                draftPairingPort = ""
+                            }
+                            Toast.makeText(this@StartActivity, msg, Toast.LENGTH_LONG).show()
                             render()
                         }
                     }
@@ -311,12 +329,22 @@ class StartActivity : ComponentActivity() {
                             PixAdbClient.getInstance(this@StartActivity).revokeAndReset()
                             bridgeStatusMessage = "Pairing revoked and all keys wiped."
                             runOnUiThread {
+                                draftPairingCode = ""
+                                draftPairingPort = ""
                                 Toast.makeText(this@StartActivity, bridgeStatusMessage, Toast.LENGTH_SHORT).show()
                                 render()
                             }
                         }
                     }, params(top = 8))
                 }
+                val shizukuOnly = runCatching { ShellClient.shizukuOnlyState(this@StartActivity) }.getOrDefault(ShellClient.State.NOT_INSTALLED)
+                val fallbackAction = when (shizukuOnly) {
+                    ShellClient.State.NOT_INSTALLED -> "Optional fallback: Install Shizuku"
+                    ShellClient.State.NOT_RUNNING -> "Optional fallback: Open Shizuku"
+                    ShellClient.State.NO_PERMISSION -> "Optional fallback: Grant Shizuku permission"
+                    ShellClient.State.READY -> null
+                }
+                if (fallbackAction != null) addView(button(fallbackAction, false) { resolve(shizukuOnly) }, params(top = 8))
             }
         }
 

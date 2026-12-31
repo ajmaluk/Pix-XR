@@ -61,19 +61,21 @@ class ShellService(base: Context, private val allowedClientUid: Int) : IShellSer
         val manager = DisplayManager::class.java.getDeclaredConstructor(Context::class.java)
             .apply { isAccessible = true }
             .newInstance(context)
+        val flags = displayFlagsForApi(android.os.Build.VERSION.SDK_INT)
+        @SuppressLint("WrongConstant")
         val display = if (android.os.Build.VERSION.SDK_INT >= 34) {
             // Apps in windows render at 30 fps: enough for video and reading, at half the heat.
             // The headset view itself still renders at 60 Hz, so head motion stays smooth.
             val config = android.hardware.display.VirtualDisplayConfig.Builder(name, width, height, dpi)
-                .setFlags(DISPLAY_FLAGS)
+                .setFlags(flags)
                 .setSurface(surface)
                 .setRequestedRefreshRate(APP_FPS)
                 .build()
             runCatching { manager.createVirtualDisplay(config, null, null) }.getOrNull()
-                ?: manager.createVirtualDisplay(name, width, height, dpi, surface, DISPLAY_FLAGS)
-        } else manager.createVirtualDisplay(name, width, height, dpi, surface, DISPLAY_FLAGS)
+                ?: manager.createVirtualDisplay(name, width, height, dpi, surface, flags)
+        } else manager.createVirtualDisplay(name, width, height, dpi, surface, flags)
         display ?: error("createVirtualDisplay returned null")
-        val id = display!!.display.displayId
+        val id = display.display.displayId
         displays[id] = display
         useLocalKeyboard(id)
         return id
@@ -187,15 +189,16 @@ class ShellService(base: Context, private val allowedClientUid: Int) : IShellSer
     override fun text(displayId: Int, chars: String?) {
         enforceClientUid()
         if (chars.isNullOrEmpty() || !displays.containsKey(displayId)) return
+        val bounded = if (chars.length > 256) chars.substring(0, 256) else chars
         // Single-character ASCII letters/digits map cleanly to KeyEvents via virtual keyboard;
         // Unicode scripts (e.g. Malayalam) use ACTION_MULTIPLE KeyEvent scoped strictly to this virtual display.
         val now = SystemClock.uptimeMillis()
         val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
-        val events = kcm.getEvents(chars.toCharArray())
+        val events = kcm.getEvents(bounded.toCharArray())
         if (events != null && events.isNotEmpty()) {
             for (ev in events) send(ev, displayId)
         } else {
-            send(KeyEvent(now, chars, KeyCharacterMap.VIRTUAL_KEYBOARD, 0), displayId)
+            send(KeyEvent(now, bounded, KeyCharacterMap.VIRTUAL_KEYBOARD, 0), displayId)
         }
     }
 
@@ -239,19 +242,23 @@ class ShellService(base: Context, private val allowedClientUid: Int) : IShellSer
     }
 
     private companion object {
-        const val TAG = "VisionShell"
+        const val TAG = "PixShell"
         const val SHELL = "com.android.shell"
         const val APP_FPS = 30f
         val COMPONENT = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+")
 
-        const val DISPLAY_FLAGS =
+        private const val BASE_DISPLAY_FLAGS =
             (1 shl 0) or // PUBLIC
                 (1 shl 1) or // PRESENTATION
                 (1 shl 3) or // OWN_CONTENT_ONLY
                 (1 shl 6) or // SUPPORTS_TOUCH
                 (1 shl 8) or // DESTROY_CONTENT_ON_REMOVAL: apps must not jump to the main display on exit
                 (1 shl 10) or // TRUSTED
-                (1 shl 13) or // TOUCH_FEEDBACK_DISABLED
-                (1 shl 14) // OWN_FOCUS (Android 14+)
+                (1 shl 13) // TOUCH_FEEDBACK_DISABLED
+
+        private const val FLAG_OWN_FOCUS = 1 shl 14 // Android 14+ (API 34+)
+
+        fun displayFlagsForApi(sdkInt: Int): Int =
+            if (sdkInt >= 34) BASE_DISPLAY_FLAGS or FLAG_OWN_FOCUS else BASE_DISPLAY_FLAGS
     }
 }

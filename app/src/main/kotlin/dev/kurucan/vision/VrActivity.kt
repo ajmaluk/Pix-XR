@@ -40,10 +40,14 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private lateinit var thermal: ThermalGuard
     private val thermalController = ThermalController()
     @Volatile private var currentRung = ThermalController.Rung.FULL
+    @Volatile private var lastEffRenderScale = -1f
+    @Volatile private var lastEffReducedEnv = false
     private var secondarySuspended = false
     private var volumeDownSinceMs = 0L
     @Volatile private var screenshotRequested = false
     private var audioFocusRequest: android.media.AudioFocusRequest? = null
+    private val shiftScratch = FloatArray(16)
+    private val eyeViewScratch = FloatArray(16)
     private lateinit var shell: ShellClient
     private lateinit var pinch: PinchDetector
     private lateinit var camera: CameraFeed
@@ -61,6 +65,18 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private var roomPending = false
     private var started = false
     @Volatile private var scanWanted = true
+    @Volatile private var bridgeLost = false
+    private val emergencyExitRunnable = Runnable {
+        if (volumeDownSinceMs > 0L) {
+            volumeDownSinceMs = 0L
+            Log.i("Pix", "Emergency exit triggered by volume-down hold")
+            if (::pinch.isInitialized) pinch.reset()
+            post { it.cancelInteraction("emergency_exit") }
+            Toast.makeText(this, "Emergency exit", Toast.LENGTH_SHORT).show()
+            finish()
+        }
+    }
+    private var watchFuture: java.util.concurrent.ScheduledFuture<*>? = null
     private val io = Executors.newSingleThreadScheduledExecutor()
     private val main = Handler(Looper.getMainLooper())
 
@@ -76,7 +92,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         override fun onDisplayRemoved(id: Int) = Unit
         override fun onDisplayChanged(id: Int) {
             val display = getSystemService(DisplayManager::class.java).getDisplay(id) ?: return
-            if (id == this@VrActivity.display.displayId) {
+            if (id == runCatching { this@VrActivity.display?.displayId ?: -1 }.getOrDefault(-1)) {
                 rotation = display.rotation
                 camera.onRotation(display.rotation)
             }
@@ -115,15 +131,19 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             head = HeadTracker(this)
             audio = getSystemService(AudioManager::class.java)
             volumeControlStream = AudioManager.STREAM_MUSIC
-            shell = ShellClient(this, onReady = { post { it.onShellReady() } }) {
-                pinch.reset()
+            shell = ShellClient(this, onReady = {
+                bridgeLost = shell.activeBackend == ShellClient.ActiveBackend.PIX_BRIDGE
+                post { it.onShellReady() }
+            }) {
+                if (::pinch.isInitialized) pinch.reset()
+                val label = if (bridgeLost) "Pix Bridge" else "Shizuku"
+                bridgeLost = false
                 post {
                     it.cancelInteraction("service_disconnected")
                     it.closeAll()
-                    it.toast("Lost connection to Shizuku")
+                    it.toast("Lost connection to $label")
                 }
             }
-            runCatching { shell.bind() }.onFailure { Log.w("Pix", "shell bind", it) }
             room = Room(this)
             // Fixed 60 Hz (lower frame rate rather than resolution: less heat), not lowered when hot. Only this window's preference; system settings are untouched.
             window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
@@ -174,6 +194,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                     if (scene == null) exit() else post { it.onBack() }
                 }
             })
+            runCatching { shell.bind() }.onFailure { Log.w("Pix", "shell bind", it) }
             io.execute {
                 apps = runCatching { AppRepository.load(this) }.getOrElse {
                     Log.w("Pix", "app repo load", it)
@@ -193,7 +214,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                     }
                 }
             }
-            io.scheduleWithFixedDelay(::watchWindows, 1, 1, TimeUnit.SECONDS)
+            watchFuture = io.scheduleWithFixedDelay(::watchWindows, 1, 1, TimeUnit.SECONDS)
         } catch (t: Throwable) {
             Log.e("Pix", "VrActivity.onCreate failed", t)
             Toast.makeText(this, "Pix startup failed: ${t.javaClass.simpleName}: ${t.message}", Toast.LENGTH_LONG).show()
@@ -215,44 +236,48 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun onStop() {
         // Nothing runs in the background: sensors, camera, GPU and virtual displays stop.
-        pinch.reset()
+        main.removeCallbacks(emergencyExitRunnable)
+        volumeDownSinceMs = 0L
+        if (::pinch.isInitialized) pinch.reset()
         post { s ->
             s.cancelInteraction("pause")
             s.openWindows().forEach { w -> shell.call { it.setSurface(w.displayId, null) } }
         }
-        view.queueEvent(::stopDemo) // finalize the file cleanly (before GL stops)
-        camera.configure(passthrough = false, hands = false)
-        head.stop()
-        thermal.stop()
-        abandonAudioFocusSafely()
-        persistSessionLog()
-        view.onPause()
+        if (::view.isInitialized) view.queueEvent(::stopDemo) // finalize the file cleanly (before GL stops)
+        if (::camera.isInitialized) camera.configure(passthrough = false, hands = false)
+        if (::head.isInitialized) head.stop()
+        if (::thermal.isInitialized) thermal.stop()
+        if (::audio.isInitialized) abandonAudioFocusSafely()
+        if (::deviceProfile.isInitialized) persistSessionLog()
+        if (::view.isInitialized) view.onPause()
         started = false
-        room.pause() // after GL has stopped
+        if (::room.isInitialized) room.pause() // after GL has stopped
         super.onStop()
     }
 
     private fun persistSessionLog() {
         val label = deviceProfile.summary()
         val content = diagnostics.exportCsv(label)
-        runCatching {
-            io.execute {
-                runCatching {
-                    val dir = getExternalFilesDir("logs") ?: filesDir.resolve("logs")
-                    if (!dir.exists()) dir.mkdirs()
-                    dir.resolve("session-latest.log").writeText(content)
-                }.onFailure { Log.w("Vision", "save diagnostics", it) }
-            }
-        }
+        Thread({
+            runCatching {
+                val dir = getExternalFilesDir("logs") ?: filesDir.resolve("logs")
+                if (!dir.exists()) dir.mkdirs()
+                dir.resolve("session-latest.log").writeText(content)
+            }.onFailure { Log.w("Pix", "save diagnostics", it) }
+        }, "pix-log-save").start()
     }
 
     override fun onDestroy() {
-        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
-        camera.close()
+        main.removeCallbacks(emergencyExitRunnable)
+        runCatching { getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener) }
+        watchFuture?.cancel(false)
+        if (::camera.isInitialized) camera.close()
         io.shutdownNow()
-        Thread { if (io.awaitTermination(5, TimeUnit.SECONDS)) room.close() }.start()
+        if (::room.isInitialized) {
+            Thread({ if (runCatching { io.awaitTermination(5, TimeUnit.SECONDS) }.getOrDefault(false)) room.close() }, "pix-room-close").start()
+        }
         // Killing the service process also closes all virtual displays.
-        shell.unbind()
+        if (::shell.isInitialized) shell.unbind()
         super.onDestroy()
     }
 
@@ -266,7 +291,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         hide(WindowInsets.Type.systemBars())
     }
 
-    private fun post(block: (Scene) -> Unit): Unit = view.queueEvent { scene?.let(block) }
+    private fun post(block: (Scene) -> Unit) {
+        if (::view.isInitialized) view.queueEvent { scene?.let(block) }
+    }
 
     // ---------------------------------------------------------------- heat and camera
 
@@ -324,26 +351,28 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (w <= 1 || h <= 1) return
         val buf = java.nio.ByteBuffer.allocateDirect(w * h * 4).order(java.nio.ByteOrder.nativeOrder())
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf)
-        io.execute {
-            runCatching {
-                val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
-                buf.rewind()
-                bmp.copyPixelsFromBuffer(buf)
-                val flipped = android.graphics.Bitmap.createBitmap(bmp, 0, 0, w, h, android.graphics.Matrix().apply { postScale(1f, -1f) }, false)
-                bmp.recycle()
-                val name = "pix-shot-${java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())}.png"
-                val values = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/png")
-                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/Pix")
+        runCatching {
+            io.execute {
+                runCatching {
+                    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                    buf.rewind()
+                    bmp.copyPixelsFromBuffer(buf)
+                    val flipped = android.graphics.Bitmap.createBitmap(bmp, 0, 0, w, h, android.graphics.Matrix().apply { postScale(1f, -1f) }, false)
+                    bmp.recycle()
+                    val name = "pix-shot-${java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())}.png"
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/Pix")
+                    }
+                    val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("insert failed")
+                    contentResolver.openOutputStream(uri)?.use { flipped.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, it) }
+                    flipped.recycle()
+                    post { it.toast("Saved screenshot: Pictures/Pix/$name") }
+                }.onFailure { err ->
+                    Log.w("Pix", "screenshot failed", err)
+                    post { s -> s.toast("Screenshot failed: ${err.message}") }
                 }
-                val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("insert failed")
-                contentResolver.openOutputStream(uri)?.use { flipped.compress(android.graphics.Bitmap.CompressFormat.PNG, 95, it) }
-                flipped.recycle()
-                post { it.toast("Saved screenshot: Pictures/Pix/$name") }
-            }.onFailure { err ->
-                Log.w("Pix", "screenshot failed", err)
-                post { s -> s.toast("Screenshot failed: ${err.message}") }
             }
         }
     }
@@ -360,9 +389,12 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val eff = PerformanceProfile.resolve(profile, next)
         currentRung = next
         camera.allowTwoHands = eff.allowTwoHands
-        if (next != prev) {
+        val profileChanged = eff.renderScale != lastEffRenderScale || eff.envEffectsReduced != lastEffReducedEnv
+        if (next != prev || profileChanged) {
+            if (eff.renderScale != lastEffRenderScale) lensDirty = true
+            lastEffRenderScale = eff.renderScale
+            lastEffReducedEnv = eff.envEffectsReduced
             camera.applyThermalRung(next)
-            lensDirty = true
             post { s ->
                 s.environment.reducedEffects = eff.envEffectsReduced
                 if (next.suspendSecondary != secondarySuspended) {
@@ -448,22 +480,26 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun openWindow(window: AppWindow) {
         val w = window.pixelW
         val h = window.pixelH
-        io.execute {
-            if (window.closed) return@execute
-            val error = try {
-                val service = shell.service ?: error("Shizuku is not connected")
-                window.displayId = service.createDisplay("Pix: ${window.app.label}", w, h, AppWindow.DPI, window.surface)
-                service.launch(window.displayId, window.app.component)
-            } catch (e: Exception) {
-                Log.e("Vision", "window", e)
-                e.message ?: e.javaClass.simpleName
-            }
-            if (window.closed) shell.call { it.releaseDisplay(window.displayId) }
-            else if (error != null) {
-                Log.e("Vision", "launch: $error")
-                post {
-                    it.close(window)
-                    it.toast("Couldn't open ${window.app.label}. Long-press its icon to open it on the phone")
+        runCatching {
+            io.execute {
+                if (window.closed) return@execute
+                val error = try {
+                    val service = shell.service ?: error("Pix Bridge is not connected")
+                    bridgeLost = shell.activeBackend == ShellClient.ActiveBackend.PIX_BRIDGE
+                    window.displayId = service.createDisplay("Pix: ${window.app.label}", w, h, AppWindow.DPI, window.surface)
+                    service.launch(window.displayId, window.app.component)
+                } catch (e: Exception) {
+                    Log.e("Pix", "window", e)
+                    e.message ?: e.javaClass.simpleName
+                }
+                if (window.closed) {
+                    if (window.displayId >= 0) shell.call { it.releaseDisplay(window.displayId) }
+                } else if (error != null) {
+                    Log.e("Pix", "launch: $error")
+                    post {
+                        it.close(window)
+                        it.toast("Couldn't open ${window.app.label}. Long-press its icon to open it on the phone")
+                    }
                 }
             }
         }
@@ -613,6 +649,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         return super.onGenericMotionEvent(e)
     }
 
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         val down = e.action == KeyEvent.ACTION_DOWN
         val gamepad = e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_JOYSTICK)
@@ -638,19 +675,16 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             }
             AccessibilityAndController.ControllerAction.HOME -> {
                 if (e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && stereo) {
+                    val canceled = (e.flags and KeyEvent.FLAG_CANCELED) != 0
                     if (down && e.repeatCount == 0) {
                         volumeDownSinceMs = SystemClock.uptimeMillis()
-                    } else if (down && volumeDownSinceMs > 0L && SystemClock.uptimeMillis() - volumeDownSinceMs >= 1500L) {
-                        volumeDownSinceMs = 0L
-                        Log.i("Pix", "Emergency exit triggered by volume-down hold")
-                        pinch.reset()
-                        post { it.cancelInteraction("emergency_exit") }
-                        Toast.makeText(this, "Emergency exit", Toast.LENGTH_SHORT).show()
-                        finish()
+                        main.removeCallbacks(emergencyExitRunnable)
+                        main.postDelayed(emergencyExitRunnable, 1500L)
                     } else if (!down) {
-                        val held = SystemClock.uptimeMillis() - volumeDownSinceMs
+                        main.removeCallbacks(emergencyExitRunnable)
+                        val held = if (volumeDownSinceMs > 0L) SystemClock.uptimeMillis() - volumeDownSinceMs else 0L
                         volumeDownSinceMs = 0L
-                        if (held in 1..1499) post { it.onHome() }
+                        if (!canceled && held in 1..1499) post { it.onHome() }
                     }
                 } else if (down && e.repeatCount == 0) {
                     post { it.onHome() }
@@ -763,7 +797,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 s.updateDiagnostics(Diagnostics.formatOverlayLines(sample))
                 if (now - lastDiagLogNs >= 10_000_000_000L) {
                     lastDiagLogNs = now
-                    android.util.Log.i("Vision", "diag: ${Diagnostics.formatOverlayLines(sample).joinToString(" || ")}")
+                    android.util.Log.i("Pix", "diag: ${Diagnostics.formatOverlayLines(sample).joinToString(" || ")}")
                 }
             } else {
                 s.updateDiagnostics(emptyList())
@@ -788,7 +822,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                         deviceProfile = deviceProfile.withCamera(intr, System.currentTimeMillis())
                         camera.cameraIntrinsics = intr
                         s.environment.setCameraIntrinsics(intr.camTanX, intr.camTanY)
-                        android.util.Log.i("Vision", "profile updated from ARCore: ${deviceProfile.summary()}")
+                        android.util.Log.i("Pix", "profile updated from ARCore: ${deviceProfile.summary()}")
                     }
                 }
                 if (prefs.hands && room.lens[0] > 0f) {
@@ -816,7 +850,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             }
         } catch (e: Exception) {
             // If scanning breaks, don't crash; fall back to the previous mode.
-            android.util.Log.e("Vision", "room scanning stopped", e)
+            android.util.Log.e("Pix", "room scanning stopped", e)
             room.pause()
             s.environment.dropRoom()
             s.cancelScan("Room scanning stopped")
@@ -844,12 +878,13 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val now = android.os.SystemClock.uptimeMillis()
         while (roomRestarts.isNotEmpty() && now - roomRestarts.first() > 60_000) roomRestarts.removeFirst()
         roomRestarts.addLast(now)
+        val stalledMs = room.stalledFor
         room.pause()
         if (roomRestarts.size < 3 && room.resume()) {
-            android.util.Log.w("Vision", "room tracking stalled (${room.stalledFor} ms), restarted")
+            android.util.Log.w("Pix", "room tracking stalled ($stalledMs ms), restarted")
             return
         }
-        android.util.Log.w("Vision", "room tracking keeps stalling, switching to simple mode")
+        android.util.Log.w("Pix", "room tracking keeps stalling, switching to simple mode")
         s.environment.dropRoom()
         s.cancelScan("Room tracking stalled, switched to simple mode")
         runOnUiThread {
@@ -914,12 +949,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         Matrix.frustumM(proj, 0, l * NEAR, r * NEAR, b * NEAR, t * NEAR, NEAR, 50f)
         Matrix.transposeM(view4, 0, head, 0)
         Matrix.translateM(view4, 0, -room.position[0], -room.position[1], -room.position[2])
-        val shift = FloatArray(16)
-        Matrix.setIdentityM(shift, 0)
-        shift[12] = -eyeX
-        val eyeView = FloatArray(16)
-        Matrix.multiplyMM(eyeView, 0, shift, 0, view4, 0)
-        Matrix.multiplyMM(viewProj, 0, proj, 0, eyeView, 0)
+        Matrix.setIdentityM(shiftScratch, 0)
+        shiftScratch[12] = -eyeX
+        Matrix.multiplyMM(eyeViewScratch, 0, shiftScratch, 0, view4, 0)
+        Matrix.multiplyMM(viewProj, 0, proj, 0, eyeViewScratch, 0)
         s.draw(head, viewProj, tans)
     }
 
@@ -954,7 +987,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             drawEye(s, -DEMO_TAN_X, -DEMO_TAN_Y, DEMO_TAN_X, DEMO_TAN_Y, 0f, demoHead)
         }
         if (!ok) {
-            android.util.Log.w("Vision", "could not render demo frame")
+            android.util.Log.w("Pix", "could not render demo frame")
             stopDemo()
             demoFailed = true
         }

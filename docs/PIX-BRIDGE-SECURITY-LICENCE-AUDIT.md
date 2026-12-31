@@ -34,7 +34,7 @@ Supply-chain guardrail: `settings.gradle.kts` restricts `jitpack.io` strictly to
 
 ## 3. Private Single-Client & Restricted Operations Audit
 
-- **Key storage (`PixAdbClient`):** RSA-2048 private key is **envelope-encrypted** with an **AndroidKeyStore AES-256-GCM** master key (`in.uthakkan.pix.bridge_wrap_key`) and stored at `filesDir/pix_bridge_key.enc` (`allowBackup="false"`). Plaintext key bytes are zeroed in `finally` after loading. No plaintext private key is stored on disk.
+- **Key storage (`PixAdbClient`):** RSA-2048 private key is **envelope-encrypted** with an **AndroidKeyStore AES-256-GCM** master key (`in.uthakkan.pix.bridge_wrap_key`) and stored at `filesDir/pix_bridge_key.enc` (`allowBackup="false"`, plus `res/xml/data_extraction_rules.xml` excluding `root`/`file`/`sharedpref` from cloud-backup and device-transfer on Android 12+). Plaintext key bytes are zeroed in `finally` after loading. No plaintext private key is stored on disk.
 - **Revocation:** `"Revoke Pix Bridge pairing & delete keys"` disconnects ADB, calls `destroy()` on `PixBridgeServer`, deletes `pix_bridge_key.enc` & `pix_bridge_cert.der`, removes both Keystore aliases, and clears `Prefs.bridgePaired`.
 - **Command allowlist (`PixBridge.bridgeStartCommand` + `isAllowedBridgeCommand`):**
   - Only permits launching our own APK's `PixBridgeServer` via `app_process -Djava.class.path=<safe-/data/app/...apk> /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &` (or fallback Shizuku starter scripts).
@@ -54,8 +54,10 @@ Supply-chain guardrail: `settings.gradle.kts` restricts `jitpack.io` strictly to
 
 ## 5. Final APK & Manifest Verification
 
-- **APK:** `~/Desktop/Pix.apk` — **94,412,447 bytes**, SHA-256 `04f6588008ae4834aa58b714857413a2978478775ffade694ff87a2f0b1f9805`.
+- **APK:** `~/Desktop/Pix.apk` — **94,412,526 bytes**, SHA-256 `07183fa819add3709e39aa824a54fe9c353bc67a33867b34dcd7da76834a17f2`.
 - **Permissions (`aapt2 dump badging`):** `CAMERA`, `HIGH_SAMPLING_RATE_SENSORS`, `INTERNET` (loopback-enforced), `in.uthakkan.pix.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`, `moe.shizuku.manager.permission.API_V23`. Implied legacy permissions (`WRITE_EXTERNAL_STORAGE`, `READ_EXTERNAL_STORAGE`, `READ_PHONE_STATE`) from `libadb-android` AAR merger were caught and explicitly removed via `tools:node="remove"`.
 - **Native libs:** `arm64-v8a` (`libconscrypt_jni.so`, `libspake2.so`, `libarcore_sdk_*.so`, `libmediapipe_tasks_jni.so`, `libLiteRt*.so`) + `x86_64` (debug only).
 - **Tests:** **71/71 passed** across **20 suites** (0 failures, 0 errors, 0 skipped).
+- **Lint:** **0 errors**, 33 informational warnings (`note` level), including 3 `TrustAllX509TrustManager` notes **inside** `libadb-android:3.1.1` and `bcpkix-jdk15to18:1.81` (expected for ADB self-signed peer certs authenticated via SPAKE2 pairing and key pinning; Pix app code defines no trust-all manager).
+- **Emulator (`KallanTest`, API 35, no Shizuku installed):** `PixBridgeServer` attached as UID 2000 for single client `in.uthakkan.pix` in ~71 ms, survived ADB shell exit, and exited cleanly on client `force-stop`. See `docs/DEEP-REVIEW-REPORT.md`.
 

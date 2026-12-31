@@ -28,8 +28,8 @@ import kotlin.math.hypot
 import kotlin.math.sqrt
 
 /**
- * Rear camera: real-world passthrough and/or hand tracking. Frames are processed in memory only;
- * they are never stored, and the app has no internet permission.
+ * Rear camera: real-world passthrough and/or hand tracking. Frames are processed in memory only
+ * and never leave the device (INTERNET is restricted strictly to loopback ADB pairing).
  */
 class CameraFeed(
     private val activity: ComponentActivity,
@@ -45,8 +45,9 @@ class CameraFeed(
     private val busy = AtomicBoolean()
     private val worker = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
-    private var passthrough = false
-    private var hands = false
+    @Volatile private var passthrough = false
+    @Volatile private var hands = false
+    @Volatile private var closed = false
     private var analysis: ImageAnalysis? = null
 
     val lock = Any()
@@ -97,6 +98,7 @@ class CameraFeed(
     }
 
     fun configure(passthrough: Boolean, hands: Boolean) {
+        if (closed) return
         if (passthrough == this.passthrough && hands == this.hands) return
         this.passthrough = passthrough
         this.hands = hands
@@ -107,17 +109,18 @@ class CameraFeed(
                 cameraStatus = Diagnostics.CameraStatus.OFF
             }
             provider?.unbindAll()
-            worker.execute { pinch.reset() }
+            runCatching { worker.execute { pinch.reset() } }
             return
         }
         cameraStatus = Diagnostics.CameraStatus.OPENING
         val future = ProcessCameraProvider.getInstance(activity)
         future.addListener({
+            if (closed) return@addListener
             try {
                 provider = future.get()
-                bind()
+                if (!closed) bind()
             } catch (e: Exception) {
-                Log.e("Vision", "camera", e)
+                Log.e("Pix", "camera", e)
                 cameraStatus = Diagnostics.CameraStatus.ERROR
                 onError("Couldn't open the camera")
             }
@@ -130,10 +133,14 @@ class CameraFeed(
     }
 
     fun close() {
+        if (closed) return
+        closed = true
         provider?.unbindAll()
-        worker.execute {
-            landmarker?.close()
-            landmarker = null
+        runCatching {
+            worker.execute {
+                landmarker?.close()
+                landmarker = null
+            }
         }
         worker.shutdown()
     }
@@ -145,8 +152,8 @@ class CameraFeed(
         val nextSize = Size(rung.passthroughW, rung.passthroughH)
         if (nextSize != passthroughTarget) {
             passthroughTarget = nextSize
-            if (passthrough && provider != null) {
-                activity.mainExecutor.execute { if (passthrough) runCatching { bind() } }
+            if (passthrough && provider != null && !closed) {
+                activity.mainExecutor.execute { if (passthrough && !closed) runCatching { bind() } }
             }
         }
     }
@@ -194,7 +201,11 @@ class CameraFeed(
                 }
             }
         }
-        p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
+        runCatching { p.bindToLifecycle(activity, CameraSelector.DEFAULT_BACK_CAMERA, analysis) }
+            .onFailure {
+                Log.e("Pix", "camera bind failed", it)
+                cameraStatus = Diagnostics.CameraStatus.ERROR
+            }
     }
 
     private fun store(image: ImageProxy) {
@@ -270,7 +281,7 @@ class CameraFeed(
                         out[i + 1] = s * (l[3] - v) / l[1]
                     }
                 } catch (e: Exception) {
-                    Log.w("Vision", "hand image", e)
+                    Log.w("Pix", "hand image", e)
                 } finally {
                     busy.set(false)
                 }
@@ -296,7 +307,7 @@ class CameraFeed(
             val detector = landmarker ?: create().also { landmarker = it }
             handle(detector.detectForVideo(BitmapImageBuilder(target).build(), now), project)
         } catch (e: Exception) {
-            Log.e("Vision", "hand tracking", e)
+            Log.e("Pix", "hand tracking", e)
             handsFailed = true
             handStatus = Diagnostics.HandStatus.ERROR
             onError("Couldn't start hand tracking")
@@ -418,7 +429,7 @@ class CameraFeed(
     private fun stats(gap: Float?) {
         val now = SystemClock.uptimeMillis()
         if (now - statSince < 1000) return
-        Log.i("Vision", "hand: frames=$statFrames seen=$statHands gap=${gap?.let { "%.2f".format(it) } ?: "-"} palm=${"%.2f".format(lastPalm)}")
+        Log.i("Pix", "hand: frames=$statFrames seen=$statHands gap=${gap?.let { "%.2f".format(it) } ?: "-"} palm=${"%.2f".format(lastPalm)}")
         statSince = now
         statFrames = 0
         statHands = 0
@@ -440,7 +451,7 @@ class CameraFeed(
         return try {
             build(Delegate.GPU)
         } catch (e: Exception) {
-            Log.w("Vision", "no GPU, falling back to CPU", e)
+            Log.w("Pix", "no GPU, falling back to CPU", e)
             build(Delegate.CPU)
         }
     }

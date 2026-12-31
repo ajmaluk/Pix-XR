@@ -89,18 +89,18 @@ object PixBridge {
     /** Strict safe command builder for launching our own [PixBridgeServer] inside `app_process`. */
     fun bridgeStartCommand(apkPath: String): String {
         val clean = apkPath.trim()
-        require(SAFE_APK_PATH.matches(clean)) { "Unsafe APK path rejected: $clean" }
+        require(!clean.contains("..") && SAFE_APK_PATH.matches(clean)) { "Unsafe APK path rejected: $clean" }
         return "app_process -Djava.class.path=$clean /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &"
     }
 
     /**
      * Strict restricted command allowlist for Pix Bridge: permits ONLY starting our private
      * [PixBridgeServer] or the fallback Shizuku starter script. Blocks shell chaining, redirection,
-     * uninstalls, settings writes, and arbitrary commands.
+     * traversal, uninstalls, settings writes, and arbitrary commands.
      */
     fun isAllowedBridgeCommand(cmd: String): Boolean {
         val trimmed = cmd.trim()
-        if (trimmed.isEmpty()) return false
+        if (trimmed.isEmpty() || ".." in trimmed) return false
         val forbidden = listOf(";", "&&", "||", "|", "`", "$(", "\n", "\r", "rm ", "pm ", "settings ", "input ", "chmod ")
         if (forbidden.any { it in trimmed }) return false
         if (trimmed.matches(BRIDGE_SERVER_CMD_REGEX)) return true

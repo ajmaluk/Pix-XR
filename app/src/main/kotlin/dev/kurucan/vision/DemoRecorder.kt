@@ -14,7 +14,7 @@ import android.view.Surface
 /**
  * Demo video: independent of the two eye views sent to the headset, writes a flat image without lens distortion
  * straight to MP4 using the phone's hardware encoder. Frames go from the GPU to the encoder without touching the CPU.
- * Used only on the GL thread. The file is written to the phone's Movies/Vision folder (visible in the gallery);
+ * Used only on the GL thread. The file is written to the phone's Movies/Pix folder (visible in the gallery);
  * the app touches no other file and sends nothing anywhere.
  */
 class DemoRecorder private constructor(
@@ -70,7 +70,7 @@ class DemoRecorder private constructor(
         drainer.join(3000)
         runCatching { codec.stop() }
         codec.release()
-        if (muxing) runCatching { muxer.stop() }.onFailure { Log.w("Vision", "could not finalize demo", it) }
+        if (muxing) runCatching { muxer.stop() }.onFailure { Log.w("Pix", "could not finalize demo", it) }
         runCatching { muxer.release() }
         runCatching { fd.close() }
         EGL14.eglDestroySurface(EGL14.eglGetCurrentDisplay(), surface)
@@ -80,7 +80,7 @@ class DemoRecorder private constructor(
             // Writing finished: the file now shows up in the gallery.
             runCatching { resolver.update(uri, android.content.ContentValues().apply { put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) }
         } else runCatching { resolver.delete(uri, null, null) } // don't leave an empty entry behind
-        Log.i("Vision", "demo: finished $frames frames -> $name")
+        Log.i("Pix", "demo: finished $frames frames -> $name")
     }
 
     private fun drain() {
@@ -116,7 +116,7 @@ class DemoRecorder private constructor(
                 }
             }
         } catch (e: Exception) {
-            Log.w("Vision", "demo encoder", e)
+            Log.w("Pix", "demo encoder", e)
         }
     }
 
@@ -150,7 +150,7 @@ class DemoRecorder private constructor(
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                     // Emit frames immediately without buffering, so the "don't submit when behind" limit above isn't hit.
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                    if (android.os.Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
+                    setInteger(MediaFormat.KEY_LATENCY, 1)
                 }
                 codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -164,7 +164,7 @@ class DemoRecorder private constructor(
                 Log.i("Pix", "demo: started Movies/Pix/$name")
                 DemoRecorder(context.applicationContext, uri, fd, name, codec, input, muxer, surface)
             } catch (e: Exception) {
-                Log.e("Vision", "could not start demo recording", e)
+                Log.e("Pix", "could not start demo recording", e)
                 runCatching { fd?.close() }
                 uri?.let { u -> runCatching { resolver.delete(u, null, null) } }
                 input?.release()
