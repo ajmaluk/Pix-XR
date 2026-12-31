@@ -16,6 +16,16 @@ class PixBridgeTest {
         assertNull(PixBridge.validatePairingCode("12ab56"))
     }
 
+    @Test fun clipboardSixDigitExtractionIsStrict() {
+        assertEquals("654321", PixBridge.extractExactSixDigits("654321"))
+        assertEquals("654321", PixBridge.extractExactSixDigits(" 654 321 "))
+        assertEquals("654321", PixBridge.extractExactSixDigits("654-321"))
+        assertNull(PixBridge.extractExactSixDigits("code is 654321"))
+        assertNull(PixBridge.extractExactSixDigits("12345"))
+        assertNull(PixBridge.extractExactSixDigits("1234567"))
+        assertNull(PixBridge.extractExactSixDigits(null))
+    }
+
     @Test fun loopbackHostPolicyRejectsNonLoopbackAddresses() {
         assertTrue(PixBridge.isAllowedLoopbackHost("127.0.0.1"))
         assertTrue(PixBridge.isAllowedLoopbackHost("localhost"))
@@ -30,30 +40,42 @@ class PixBridgeTest {
         assertFalse(PixBridge.isValidPort(70000))
     }
 
-    @Test fun commandAllowlistBlocksUnrestrictedShell() {
-        assertTrue(PixBridge.isAllowedBridgeCommand("sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh"))
-        assertTrue(PixBridge.isAllowedBridgeCommand("sh /data/app/~~abc/lib/arm64/libshizuku.so"))
+    @Test fun commandAllowlistAllowsOnlyPixBridgeServer() {
         val validServerCmd = PixBridge.bridgeStartCommand("/data/app/~~xyz/in.uthakkan.pix-1/base.apk")
         assertTrue(PixBridge.isAllowedBridgeCommand(validServerCmd))
+        assertFalse(PixBridge.isAllowedBridgeCommand("sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh"))
+        assertFalse(PixBridge.isAllowedBridgeCommand("sh /data/app/~~abc/lib/arm64/libshizuku.so"))
         assertFalse(PixBridge.isAllowedBridgeCommand("$validServerCmd; id"))
         assertFalse(PixBridge.isAllowedBridgeCommand("app_process -Djava.class.path=/data/app/../evil.apk /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &"))
         assertFalse(PixBridge.isAllowedBridgeCommand("app_process -Djava.class.path=/tmp/evil.apk /system/bin dev.kurucan.vision.PixBridgeServer </dev/null >/dev/null 2>&1 &"))
-        assertFalse(PixBridge.isAllowedBridgeCommand("sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh; rm -rf /"))
         assertFalse(PixBridge.isAllowedBridgeCommand("pm uninstall com.example.app"))
         assertFalse(PixBridge.isAllowedBridgeCommand("settings put global adb_enabled 0"))
         assertFalse(PixBridge.isAllowedBridgeCommand("input tap 500 500"))
         assertFalse(PixBridge.isAllowedBridgeCommand("echo $(whoami)"))
     }
 
-    @Test fun recoveryGuidanceReflectsStateHonestly() {
-        val ready = PixBridge.CapabilityReport(true, true, true, "SUPPORTED_INSTALLED", true, true, true, true, false, false)
-        assertEquals(PixBridge.Backend.SHIZUKU_APP, ready.recommendedBackend)
-        assertTrue(PixBridge.recoveryGuidance(ready).contains("Bridge ready"))
+    @Test fun shortStatusAndRecommendedPageMatchState() {
+        val ready = PixBridge.CapabilityReport(
+            bridgeReady = true,
+            bridgePaired = true,
+            arCoreStatus = "SUPPORTED_INSTALLED",
+            cameraPermission = true,
+            developerOptionsEnabled = true,
+            wirelessDebuggingEnabled = true,
+            keystoreIdentityPresent = true,
+            hasInternetPermission = true,
+            notificationsAllowed = true,
+        )
+        assertTrue(PixBridge.shortStatusHint(ready).contains("active"))
+        assertEquals(8, PixBridge.nextRecommendedPage(ready))
 
-        val rebooted = ready.copy(shizukuRunning = false, shizukuPermission = false)
-        assertTrue(PixBridge.recoveryGuidance(rebooted).contains("reboot"))
+        val noCam = ready.copy(cameraPermission = false)
+        assertEquals(1, PixBridge.nextRecommendedPage(noCam))
 
-        val fresh = ready.copy(shizukuInstalled = false, shizukuRunning = false, shizukuPermission = false)
-        assertTrue(PixBridge.recoveryGuidance(fresh).contains("TLS 1.3 + SPAKE2"))
+        val noBridge = ready.copy(bridgeReady = false)
+        assertEquals(2, PixBridge.nextRecommendedPage(noBridge))
+
+        val wifiOff = ready.copy(bridgeReady = false, wirelessDebuggingEnabled = false)
+        assertTrue(PixBridge.shortStatusHint(wifiOff).contains("Wireless Debugging"))
     }
 }

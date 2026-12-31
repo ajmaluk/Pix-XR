@@ -1,0 +1,4 @@
+Ajmal video 1 Jan: UI wall of text bad, manual pairing code/port, Shizuku STOPPED, Cam NEEDED, Wireless Debug ON, Pairing not open Connect off.
+Fix: page-by-page wizard P1 status P2 camera P3 Bridge connect P4 input P5 room P6 optics P7 accessibility P8 diagnostics P9 ready. One job/screen, progress, big button. Remove Shizuku/computer from main flow, remove moe.shizuku permission.
+Pairing max automation: auto mDNS ports never ask port, one tap opens pairing screen + Pix notification/floating 6-digit entry, auto pair/connect/start/verify/advance, remember key auto-reconnect every launch, reboot one tap. Investigate legitimate auto-read, never fake/secret. Highest privilege shell UID2000 restricted.
+Clean efficient, self-test, export Desktop Pix.apk report. Acceptance Ajmal video bridge READY window opens no Shizuku.

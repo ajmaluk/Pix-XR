@@ -632,7 +632,7 @@ class Scene(
                 waiting = app
                 host.reconnect()
                 toast("Connecting for ${app.label}; it will open when ready")
-            } else toast("Shizuku is off. Complete the steps on the start screen")
+            } else toast("Pix Bridge is off. Reconnect on the start screen")
             return
         }
         // No window is ever closed automatically, so unsaved work isn't lost.

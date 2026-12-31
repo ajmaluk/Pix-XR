@@ -65,7 +65,6 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private var roomPending = false
     private var started = false
     @Volatile private var scanWanted = true
-    @Volatile private var bridgeLost = false
     private val emergencyExitRunnable = Runnable {
         if (volumeDownSinceMs > 0L) {
             volumeDownSinceMs = 0L
@@ -131,17 +130,12 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             head = HeadTracker(this)
             audio = getSystemService(AudioManager::class.java)
             volumeControlStream = AudioManager.STREAM_MUSIC
-            shell = ShellClient(this, onReady = {
-                bridgeLost = shell.activeBackend == ShellClient.ActiveBackend.PIX_BRIDGE
-                post { it.onShellReady() }
-            }) {
+            shell = ShellClient(this, onReady = { post { it.onShellReady() } }) {
                 if (::pinch.isInitialized) pinch.reset()
-                val label = if (bridgeLost) "Pix Bridge" else "Shizuku"
-                bridgeLost = false
                 post {
                     it.cancelInteraction("service_disconnected")
                     it.closeAll()
-                    it.toast("Lost connection to $label")
+                    it.toast("Lost connection to Pix Bridge")
                 }
             }
             room = Room(this)
@@ -485,7 +479,6 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 if (window.closed) return@execute
                 val error = try {
                     val service = shell.service ?: error("Pix Bridge is not connected")
-                    bridgeLost = shell.activeBackend == ShellClient.ActiveBackend.PIX_BRIDGE
                     window.displayId = service.createDisplay("Pix: ${window.app.label}", w, h, AppWindow.DPI, window.surface)
                     service.launch(window.displayId, window.app.component)
                 } catch (e: Exception) {

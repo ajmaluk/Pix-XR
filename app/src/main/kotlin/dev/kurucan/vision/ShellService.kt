@@ -21,15 +21,15 @@ import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
- * Run by Shizuku in a separate process with the shell (adb) identity.
+ * Runs inside [PixBridgeServer] in a separate process with restricted shell (UID 2000) identity.
  *
  * It does only three things: creates virtual displays, launches apps on them, and sends touch/key input to them.
- * It contains no commands for uninstalling packages, clearing data or changing settings. When the main process
- * dies, Shizuku kills this process too, and the system cleans up the virtual displays on its own.
+ * It contains no commands for uninstalling packages, clearing data or changing settings. When the owning Pix
+ * process dies, PixBridgeServer releases all displays and exits automatically.
  */
 @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "BlockedPrivateApi")
 class ShellService(base: Context, private val allowedClientUid: Int) : IShellService.Stub() {
-    /** Secondary constructor kept for Shizuku reflection compatibility. */
+    /** Secondary constructor kept for reflective callers. */
     constructor(base: Context) : this(base, -1)
 
     private fun enforceClientUid() {

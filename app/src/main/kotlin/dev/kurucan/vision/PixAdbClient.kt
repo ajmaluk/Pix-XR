@@ -183,13 +183,20 @@ class PixAdbClient private constructor(private val appContext: Context) : AbsAdb
         requireLoopback(LOOPBACK, pairingPort)
         Log.i("Pix", "Starting loopback TLS1.3+SPAKE2 pairing on $LOOPBACK:$pairingPort")
         val ok = pair(LOOPBACK, pairingPort, code)
-        if (!ok) error("Pairing rejected by Android Wireless Debugging (wrong code or dialog closed)")
+        if (!ok) error("Pairing rejected (wrong code or dialog closed)")
         Prefs(appContext).bridgePaired = true
         Log.i("Pix", "Loopback ADB pairing succeeded")
     }
 
-    /** Discovers the local _adb-tls-connect._tcp port (or uses [explicitPort]), connects over 127.0.0.1, and starts [PixBridgeServer]. */
-    fun connectAndStartBridge(explicitPort: Int? = null, timeoutMs: Long = 8000L): Result<Unit> = runCatching {
+    enum class Stage { CONNECTING, STARTING, VERIFYING }
+
+    /** Discovers the local _adb-tls-connect._tcp port (or uses [explicitPort]), connects over 127.0.0.1, starts [PixBridgeServer], and verifies live binder round-trip. */
+    fun connectAndStartBridge(
+        explicitPort: Int? = null,
+        timeoutMs: Long = 8000L,
+        onStage: (Stage) -> Unit = {},
+    ): Result<Unit> = runCatching {
+        onStage(Stage.CONNECTING)
         var port = explicitPort ?: discoverLocalPort(AdbMdns.SERVICE_TYPE_TLS_CONNECT, timeoutMs)
             ?: error("Wireless Debugging port not found. Ensure Wireless Debugging is turned ON.")
         requireLoopback(LOOPBACK, port)
@@ -211,6 +218,7 @@ class PixAdbClient private constructor(private val appContext: Context) : AbsAdb
             val detail = connectErr?.let { " (${it.javaClass.simpleName}: ${it.message})" }.orEmpty()
             error("ADB loopback connection refused on port $port$detail (re-pair if revoked)")
         }
+        onStage(Stage.STARTING)
         val cmd = PixBridge.bridgeStartCommand(appContext.applicationInfo.sourceDir)
         check(PixBridge.isAllowedBridgeCommand(cmd)) { "Bridge command failed allowlist check" }
         val attached = CountDownLatch(1)
@@ -226,13 +234,23 @@ class PixAdbClient private constructor(private val appContext: Context) : AbsAdb
                 attached.countDown()
             }
             if (!attached.await(6000L, TimeUnit.MILLISECONDS) && !PixBridgeSession.isConnected) {
-                error("PixBridgeServer did not attach in time (check logcat -s Pix PixBridgeServer)")
+                error("PixBridgeServer did not attach in time")
             }
         } finally {
             PixBridgeSession.removeListener(listener)
         }
-        Log.i("Pix", "Pix Bridge connected and active without separate Shizuku")
+        onStage(Stage.VERIFYING)
+        if (!verifyBridgeAlive()) {
+            error("PixBridgeServer attached but binder verification failed")
+        }
+        Log.i("Pix", "Pix Bridge connected and verified (shell UID 2000 restricted)")
     }
+
+    /** Executes a harmless restricted binder round-trip proving UID guard & live IPC work. */
+    fun verifyBridgeAlive(): Boolean = runCatching {
+        val svc = PixBridgeSession.service ?: return false
+        PixBridgeSession.isConnected && svc.hasContent(-1) == -1
+    }.getOrDefault(false)
 
     /** Discovers a loopback mDNS service port using Android NsdManager via libadb-android. */
     fun discoverLocalPort(serviceType: String, timeoutMs: Long = 5000L): Int? {
