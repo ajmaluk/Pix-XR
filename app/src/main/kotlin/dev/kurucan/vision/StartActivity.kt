@@ -152,7 +152,10 @@ class StartActivity : ComponentActivity() {
         Log.i("Pix", "StartActivity.onCreate pkg=$packageName flavor=${BuildConfig.FLAVOR} sdk=${android.os.Build.VERSION.SDK_INT}")
         enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         prefs = Prefs(this)
-        page = savedInstanceState?.getInt(KEY_PAGE, PAGE_STATUS)?.coerceIn(0, PAGE_READY) ?: PAGE_STATUS
+        val initialReady = runCatching { PixBridge.probe(this) }.getOrNull()
+        val skipToReady = savedInstanceState == null && (prefs.setupComplete || (initialReady?.cameraPermission == true && initialReady.bridgeReady))
+        page = savedInstanceState?.getInt(KEY_PAGE, PAGE_STATUS)?.coerceIn(0, PAGE_READY)
+            ?: if (skipToReady) PAGE_READY else PAGE_STATUS
 
         buildShell()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -781,13 +784,9 @@ class StartActivity : ComponentActivity() {
         }
 
         card {
-            addView(toggle("Scan room on entry", prefs.room) { prefs.room = it })
+            addView(toggle("Scan room on entry (heavier)", prefs.room) { prefs.room = it })
             addView(divider())
-            addView(toggle("Per-eye calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it })
-            addView(divider())
-            addView(toggle("21-point hand skeleton", prefs.articulatedHand) { prefs.articulatedHand = it })
-            addView(divider())
-            addView(toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it })
+            addView(toggle("Smooth translucent hand mesh", prefs.articulatedHand) { prefs.articulatedHand = it })
         }
         footerActionRow("Back", { goTo(PAGE_INPUT) }, "Next →", primaryRight = true) { goTo(PAGE_COMFORT) }
     }
@@ -817,11 +816,27 @@ class StartActivity : ComponentActivity() {
     // ---------------------------------------------------------------- P11: Diagnostics & Demo
 
     private fun renderDiagnostics() {
-        bodyContainer.addView(label("Diagnostics & demo", 28f, 750))
-        bodyContainer.addView(label("Optional FPS, thermal, tracking, screenshot, and 1080p demo tools.", 14.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(16)) })
+        val dev = prefs.devTools
+        bodyContainer.addView(label("Developer tools", 28f, 750))
+        bodyContainer.addView(label("Off by default. Keeps cyan calibration grid and HUD out of normal VR.", 14f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(14)) })
 
         card {
-            addView(toggle("Diagnostics overlay", prefs.diagnostics) { prefs.diagnostics = it })
+            addView(toggle("Enable developer tools", dev) {
+                prefs.devTools = it
+                if (!it) {
+                    prefs.calibrationGrid = false
+                    prefs.diagnostics = false
+                }
+                renderPage()
+            })
+            if (dev) {
+                addView(divider())
+                addView(toggle("Compact diagnostics HUD", prefs.diagnostics) { prefs.diagnostics = it })
+                addView(divider())
+                addView(toggle("Calibration grid (dev only)", prefs.calibrationGrid) { prefs.calibrationGrid = it })
+                addView(divider())
+                addView(toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it })
+            }
             addView(divider())
             addView(toggle("Record 1080p demo video", prefs.demo) { prefs.demo = it })
         }
@@ -860,7 +875,7 @@ class StartActivity : ComponentActivity() {
         }
 
         footerContainer.addView(button("Start VR", true) { enter(true) }, params())
-        footerActionRow("Back", { goTo(PAGE_DIAGNOSTICS) }, "Try without headset") { enter(false) }
+        footerActionRow("Setup & Perms", { goTo(PAGE_STATUS) }, "Try without headset") { enter(false) }
     }
 
     // ---------------------------------------------------------------- Bridge Helpers
@@ -1032,6 +1047,7 @@ class StartActivity : ComponentActivity() {
     }
 
     private fun launch(stereo: Boolean) {
+        prefs.setupComplete = true
         prefs.stereo = stereo
         startActivity(Intent(this, VrActivity::class.java))
     }

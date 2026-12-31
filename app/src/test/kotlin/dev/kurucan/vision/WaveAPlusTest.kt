@@ -8,7 +8,7 @@ import org.junit.Test
 class WaveAPlusTest {
     @Test fun thermalLadderAlwaysOverridesPerformanceProfile() {
         val perfCool = PerformanceProfile.resolve(PerformanceProfile.Preset.PERFORMANCE, ThermalController.Rung.FULL)
-        assertEquals(1.4f, perfCool.renderScale, 1e-4f)
+        assertEquals(1.2f, perfCool.renderScale, 1e-4f)
         assertFalse(perfCool.thermalOverrideActive)
 
         val perfHot = PerformanceProfile.resolve(PerformanceProfile.Preset.PERFORMANCE, ThermalController.Rung.ENV_EFFECTS)
@@ -18,7 +18,7 @@ class WaveAPlusTest {
         assertTrue(perfHot.thermalOverrideActive)
 
         val ecoCool = PerformanceProfile.resolve(PerformanceProfile.Preset.ECO, ThermalController.Rung.FULL)
-        assertEquals(1.0f, ecoCool.renderScale, 1e-4f)
+        assertEquals(0.8f, ecoCool.renderScale, 1e-4f)
         assertFalse(ecoCool.allowTwoHands)
         assertEquals(20f, ecoCool.windowFps, 1e-4f)
     }

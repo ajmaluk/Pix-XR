@@ -18,11 +18,11 @@ object PerformanceProfile {
         val allowEnvEffects: Boolean,
         val targetWindowFps: Float,
     ) {
-        ECO("Eco", 1.0f, 640, 480, 80L, false, false, 20f),
-        BALANCED("Balanced", 1.25f, 960, 720, 35L, true, true, 30f),
-        PERFORMANCE("Performance", 1.4f, 1280, 960, 30L, true, true, 30f),
-        CINEMA("Cinema", 1.3f, 640, 480, 60L, false, false, 30f),
-        CONNECT("Connect", 1.2f, 640, 480, 80L, false, false, 60f),
+        ECO("Eco", 0.80f, 480, 360, 90L, false, false, 20f),
+        BALANCED("Balanced", 1.0f, 640, 480, 55L, false, true, 30f),
+        PERFORMANCE("Performance", 1.20f, 960, 720, 35L, true, true, 30f),
+        CINEMA("Cinema", 1.05f, 480, 360, 80L, false, false, 30f),
+        CONNECT("Connect", 1.0f, 480, 360, 90L, false, false, 60f),
     }
 
     data class EffectiveSettings(

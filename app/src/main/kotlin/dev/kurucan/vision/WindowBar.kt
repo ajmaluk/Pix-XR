@@ -52,7 +52,7 @@ object WindowBar {
             barY = barY,
             pillWidth = pillW,
             pillHeight = pillH,
-            pillHitPad = maxOf(0.045f, pillH * 0.7f),
+            pillHitPad = maxOf(0.085f, pillH * 1.15f),
             buttonSize = buttonSize,
             closeX = -offset,
             moreX = offset,

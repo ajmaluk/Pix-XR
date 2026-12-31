@@ -42,6 +42,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     @Volatile private var currentRung = ThermalController.Rung.FULL
     @Volatile private var lastEffRenderScale = -1f
     @Volatile private var lastEffReducedEnv = false
+    @Volatile private var dynamicScale = 1.0f
+    private var frameEmaMs = 16.6f
+    private var lastDynAdjustMs = 0L
+    private var lastLensRebuildMs = 0L
     private var secondarySuspended = false
     private var volumeDownSinceMs = 0L
     @Volatile private var screenshotRequested = false
@@ -745,11 +749,29 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val s = scene ?: return
         val now = System.nanoTime()
         val rawDelta = if (lastFrame == 0L) 0L else now - lastFrame
-        if (rawDelta > 0L) diagnostics.recordFrame(rawDelta)
+        if (rawDelta > 0L) {
+            diagnostics.recordFrame(rawDelta)
+            val ms = (rawDelta * 1e-6f).coerceIn(1f, 200f)
+            frameEmaMs += (ms - frameEmaMs) * 0.08f
+        }
         val dt = (rawDelta * 1e-9f).coerceIn(0.001f, 0.05f)
         lastFrame = now
         if (now - lastDiagSnapshotNs >= 1_000_000_000L) {
             lastDiagSnapshotNs = now
+            val upMs = SystemClock.uptimeMillis()
+            // Dynamic resolution scaler (smooth hysteresis prevents GPU FBO resize flicker).
+            if (stereo && upMs - lastDynAdjustMs >= 2000L) {
+                val targetDyn = when {
+                    frameEmaMs > 23f -> (dynamicScale - 0.10f).coerceAtLeast(0.72f)
+                    frameEmaMs < 15.5f -> (dynamicScale + 0.06f).coerceAtMost(1.0f)
+                    else -> dynamicScale
+                }
+                if (kotlin.math.abs(targetDyn - dynamicScale) >= 0.06f) {
+                    dynamicScale = targetDyn
+                    lastDynAdjustMs = upMs
+                    if (upMs - lastLensRebuildMs >= 3000L) lensDirty = true
+                }
+            }
             evaluateThermalLadder()
             val rung = currentRung
             val workload = ThermalController.selectWorkload(
@@ -774,7 +796,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 else -> camera.handStatus
             }
             val sample = diagnostics.captureSnapshot(
-                uptimeMs = SystemClock.uptimeMillis(),
+                uptimeMs = upMs,
                 thermalStatus = thermal.thermalStatus,
                 thermalLevel = level,
                 thermalHeadroom = thermal.thermalHeadroom,
@@ -784,10 +806,15 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 cameraStatus = camState,
                 windowCount = s.windowCount,
                 maxWindows = Scene.MAX_WINDOWS,
-                note = "rung=${rung.name} scale=${rung.renderScale} winFps=${rung.windowFps.toInt()} mode=${workload.name} in=${s.inputArbiter.activeOwner} cfl=${s.inputArbiter.conflictCount} poseFb=${s.capturePoseFallbacks}",
+                note = "rung=${rung.name} dyn=${"%.2f".format(dynamicScale)} ema=${"%.1f".format(frameEmaMs)}ms mode=${workload.name}",
             )
-            if (prefs.diagnostics) {
-                s.updateDiagnostics(Diagnostics.formatOverlayLines(sample))
+            if (prefs.devTools && prefs.diagnostics) {
+                s.updateDiagnostics(
+                    listOf(
+                        "${"%.0f".format(sample.fps)} fps · ${"%.2f".format(dynamicScale)}x · ${rung.name} · win ${s.windowCount}",
+                        "${sample.batteryTempC?.let { "%.1f°C".format(it) } ?: "temp n/a"} · ${camState.name.lowercase()} · ${handState.name.lowercase()}",
+                    ),
+                )
                 if (now - lastDiagLogNs >= 10_000_000_000L) {
                     lastDiagLogNs = now
                     android.util.Log.i("Pix", "diag: ${Diagnostics.formatOverlayLines(sample).joinToString(" || ")}")
@@ -913,6 +940,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (lensDirty) rebuildLens()
         val target = eyes ?: return
         val half = prefs.ipdMm / 2000f
+        glDisable(GL_SCISSOR_TEST)
         target.bind()
         val w = target.width / 2
         for (eye in 0..1) {
@@ -1044,13 +1072,14 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (lensMesh != 0) glDeleteBuffers(1, intArrayOf(lensMesh), 0)
         lensMesh = Gl.buffer(data)
 
-        // At the center, 1 = the screen's native resolution; profile capped by thermal ladder (thermal always overrides).
+        // At the center, 1 = native resolution; capped by profile, thermal ladder, and dynamic frame-time scaler.
+        lastLensRebuildMs = SystemClock.uptimeMillis()
         val eff = PerformanceProfile.resolve(PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal), currentRung)
-        val quality = eff.renderScale
+        val quality = (eff.renderScale * dynamicScale).coerceIn(0.65f, MAX_QUALITY)
         val density = prefs.lensMm / 1000f * metrics.xdpi / 0.0254f * quality
         val ew = max(64, ((lens.outer + lens.inner) * density).toInt())
         val eh = max(64, (lens.vertical * 2 * density).toInt())
-        if (eyes?.width != ew * 2 || eyes?.height != eh) {
+        if (eyes == null || kotlin.math.abs((eyes?.width ?: 0) - ew * 2) > 32 || kotlin.math.abs((eyes?.height ?: 0) - eh) > 24) {
             eyes?.release()
             eyes = Target(ew * 2, eh)
         }
@@ -1064,10 +1093,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         /** Demo video: 70 degrees horizontal, 16:9 (same as the camera's sharp field of view). */
         const val DEMO_TAN_X = 0.7002f
         const val DEMO_TAN_Y = 0.3939f
-        /** Render at 1.4x the screen and downsample: sharper edges, no text shimmer. More is unnoticeable and only adds heat. */
-        const val MAX_QUALITY = 1.4f
-        const val HAND_W = 640
-        const val HAND_H = 360
+        /** Capped at 1.25x so Exynos 1380 Mali-G68 stays cool and flicker-free. */
+        const val MAX_QUALITY = 1.25f
+        const val HAND_W = 384
+        const val HAND_H = 216
         val CORNERS = listOf(0 to 0, 1 to 0, 0 to 1, 0 to 1, 1 to 0, 1 to 1)
     }
 }

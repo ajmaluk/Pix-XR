@@ -11,8 +11,8 @@ class Prefs(context: Context) {
     var stereo by bool("stereo", true)
     var dwell by bool("dwell", false)
     var hands by bool("hands", false)
-    /** Scan the room on entry so windows stay fixed in the room. */
-    var room by bool("room", true)
+    /** Scan the room on entry (default OFF to reduce sustained A54 CPU/GPU heat; enable in P9 Optics). */
+    var room by bool("room", false)
     /** On: the pointer follows the hand. Off: the gazed point is selected and the hand only clicks. */
     var handPointer by bool("handPointer", true)
     var environment by int("environment", 0, 0..3)
@@ -47,6 +47,10 @@ class Prefs(context: Context) {
     var bridgePaired by bool("bridgePaired", false)
     var cameraRequested by bool("cameraRequested", false)
     var notifRequested by bool("notifRequested", false)
+    /** Developer tools gate: keeps cyan calibration grid & diagnostics HUD strictly hidden unless opted in. */
+    var devTools by bool("devTools", false)
+    /** Once setup finishes (or user starts VR), skip straight to the clean 1-screen Ready hub on launch. */
+    var setupComplete by bool("setupComplete", false)
 
     private fun bool(key: String, default: Boolean) = object : ReadWriteProperty<Prefs, Boolean> {
         override fun getValue(thisRef: Prefs, property: KProperty<*>) = store.getBoolean(key, default)

@@ -95,11 +95,11 @@ class PinchDetector(private val sink: Sink) {
     }
 
     companion object {
-        const val CLOSE = 0.34f
-        const val OPEN = 0.48f
+        const val CLOSE = 0.38f
+        const val OPEN = 0.54f
         const val FAR = 1.0f
-        const val MIN_CONFIDENCE = 0.45f
-        const val LOSS_TOLERANCE_DOWN = 12
+        const val MIN_CONFIDENCE = 0.35f
+        const val LOSS_TOLERANCE_DOWN = 15
         const val LOSS_TOLERANCE_UP = 6
     }
 }

@@ -54,7 +54,7 @@ class Scene(
     private val home = Panel(dist = 2f)
     private val tabs = Panel(yaw = 29f, dist = 2f)
     private val status = Panel(pitch = 19.5f, dist = 2f)
-    private val debugOverlay = Panel(pitch = 26f, dist = 1.95f)
+    private val debugOverlay = Panel(yaw = -19f, pitch = 29f, dist = 1.95f)
     private var debugOverlayText = ""
     private val toast = Panel(pitch = -17f, dist = 1.5f)
     private val scan = Panel(pitch = -11f, dist = 1.6f)
@@ -141,6 +141,8 @@ class Scene(
     private val tipTarget = FloatArray(10)
     private val tips = FloatArray(10)
     private val handJoints = FloatArray(HandSkeleton.LANDMARK_COUNT * 2)
+    private val smoothJoints = FloatArray(HandSkeleton.LANDMARK_COUNT * 2)
+    private var hasSmoothJoints = false
     private var hasHandJoints = false
     private val oneEuroX = OneEuroFilter()
     private val oneEuroY = OneEuroFilter()
@@ -481,9 +483,10 @@ class Scene(
     }
 
     private fun buildSettings() {
-        val rows = 22
+        val dev = prefs.devTools
+        val rows = if (dev) 14 else 9
         val rowH = 0.080f
-        val w = 1.46f
+        val w = 1.38f
         home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         var index = 0
         fun rowY() = ((rows - 1) / 2f - index++) * rowH
@@ -518,66 +521,52 @@ class Scene(
         }
         toggle("Gaze to select", prefs.dwell) { prefs.dwell = it }
         toggle("Hand tracking (pinch)", prefs.hands) { prefs.hands = it }
-        toggle("Pointer follows my hand", prefs.handPointer) { prefs.handPointer = it }
-        toggle("VR headset view", prefs.stereo) { prefs.stereo = it }
-        toggle("Wrist menu (turn your palm toward you)", prefs.wristMenu) { prefs.wristMenu = it }
-        toggle("Record demo video (flat, 1080p)", prefs.demo) { prefs.demo = it }
-        toggle("Diagnostics overlay", prefs.diagnostics) { prefs.diagnostics = it }
-        toggle("High contrast panels", prefs.highContrast) { prefs.highContrast = it }
-        toggle("Left-handed layout", prefs.leftHanded) { prefs.leftHanded = it }
-        toggle("Reduced motion", prefs.reducedMotion) { prefs.reducedMotion = it }
-        toggle("Lens calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it }
-        toggle("Articulated hand skeleton", prefs.articulatedHand) { prefs.articulatedHand = it }
-        toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it }
-        toggle("Seated mode (default)", prefs.seatedMode) { prefs.seatedMode = it }
-        stepper("Mode", immersionMode.label) { d ->
-            val entries = ImmersionModes.Mode.entries
-            val next = entries[(immersionMode.ordinal + if (d >= 0) 1 else entries.size - 1) % entries.size]
-            applyImmersionMode(next)
-        }
-        stepper("Text size", "${prefs.textScalePct}%") { d ->
-            prefs.textScalePct = (prefs.textScalePct + d * 25).coerceIn(100, 150)
-        }
+        stepper("Volume", host.volume(0)) { host.volume(it) }
+        stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
+        stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
         val perfPreset = PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal)
         stepper("Profile", perfPreset.label) { d ->
             val next = if (d >= 0) PerformanceProfile.next(perfPreset) else PerformanceProfile.Preset.entries[(perfPreset.ordinal + PerformanceProfile.Preset.entries.size - 1) % PerformanceProfile.Preset.entries.size]
             prefs.perfProfileOrdinal = next.ordinal
         }
-        stepper("Volume", host.volume(0)) { host.volume(it) }
-        stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
-        stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
-        stepper("Lens correction", "${prefs.distortion}%") { prefs.distortion += it * 10 }
+        stepper("Mode", immersionMode.label) { d ->
+            val entries = ImmersionModes.Mode.entries
+            val next = entries[(immersionMode.ordinal + if (d >= 0) 1 else entries.size - 1) % entries.size]
+            applyImmersionMode(next)
+        }
         val y = rowY()
-        home.add(Element(if (room.active) -0.3f else 0f, y, 0.5f, 0.1f, Shaders.SOLID).apply {
-            radius = 0.05f
+        home.add(Element(-0.32f, y, 0.50f, 0.095f, Shaders.SOLID).apply {
+            radius = 0.0475f
             color = floatArrayOf(1f, 1f, 1f, 0.16f)
             onClick = { host.recenter() }
         })
-        label(home, "Recenter", if (room.active) -0.3f else 0f, y, 0.045f, 600).z = 0.008f
-        if (room.active) {
-            home.add(Element(0.3f, y, 0.52f, 0.1f, Shaders.SOLID).apply {
-                radius = 0.05f
-                color = floatArrayOf(1f, 1f, 1f, 0.16f)
-                onClick = { host.rescan() }
-            })
-            label(home, "Rescan room", 0.3f, y, 0.042f, 600).z = 0.008f
-        }
-        val y2 = rowY()
-        home.add(Element(-0.34f, y2, 0.54f, 0.1f, Shaders.SOLID).apply {
-            radius = 0.05f
+        label(home, "Recenter", -0.32f, y, 0.042f, 600).z = 0.008f
+        home.add(Element(0.32f, y, 0.50f, 0.095f, Shaders.SOLID).apply {
+            radius = 0.0475f
             color = floatArrayOf(1f, 1f, 1f, 0.16f)
             onClick = { host.captureScreenshot() }
         })
-        label(home, "Screenshot", -0.34f, y2, 0.042f, 600).z = 0.008f
-        home.add(Element(0.34f, y2, 0.54f, 0.1f, Shaders.SOLID).apply {
-            radius = 0.05f
-            color = floatArrayOf(1f, 1f, 1f, 0.16f)
-            onClick = {
-                if (windows.isNotEmpty()) summonFocused()
-                else toast("Open an app first")
-            }
-        })
-        label(home, "Summon app", 0.34f, y2, 0.042f, 600).z = 0.008f
+        label(home, "Screenshot", 0.32f, y, 0.042f, 600).z = 0.008f
+        toggle("Developer tools", dev) { prefs.devTools = it }
+        if (dev) {
+            toggle("Diagnostics HUD", prefs.diagnostics) { prefs.diagnostics = it }
+            toggle("Calibration grid", prefs.calibrationGrid) { prefs.calibrationGrid = it }
+            toggle("Record demo (1080p)", prefs.demo) { prefs.demo = it }
+            toggle("Guardian (experimental)", prefs.guardianEnabled) { prefs.guardianEnabled = it }
+            val y2 = rowY()
+            home.add(Element(-0.32f, y2, 0.50f, 0.095f, Shaders.SOLID).apply {
+                radius = 0.0475f
+                color = floatArrayOf(1f, 1f, 1f, 0.16f)
+                onClick = { if (windows.isNotEmpty()) summonFocused() else toast("Open an app first") }
+            })
+            label(home, "Summon app", -0.32f, y2, 0.040f, 600).z = 0.008f
+            home.add(Element(0.32f, y2, 0.50f, 0.095f, Shaders.SOLID).apply {
+                radius = 0.0475f
+                color = floatArrayOf(1f, 1f, 1f, 0.16f)
+                onClick = { if (room.active) host.rescan() else toast("Room scan is off") }
+            })
+            label(home, "Rescan room", 0.32f, y2, 0.040f, 600).z = 0.008f
+        }
     }
 
     private fun refreshStatus() {
@@ -1290,23 +1279,24 @@ class Scene(
         windows.toList().forEach(::close)
     }
     fun updateDiagnostics(lines: List<String>) {
-        if (!prefs.diagnostics || lines.isEmpty()) {
+        if (!prefs.devTools || !prefs.diagnostics || lines.isEmpty()) {
             debugOverlay.visible = false
             return
         }
-        val joined = lines.joinToString("\n")
+        val compact = lines.take(2)
+        val joined = compact.joinToString("\n")
         if (joined == debugOverlayText) return
         debugOverlayText = joined
         debugOverlay.rebuild {
-            val h = 0.045f * lines.size + 0.055f
-            debugOverlay.add(Element(0f, 0f, 1.58f, h, Shaders.GLASS).apply {
-                radius = 0.045f
-                color = floatArrayOf(0f, 0f, 0f, 0.35f)
+            val h = 0.032f * compact.size + 0.032f
+            debugOverlay.add(Element(0f, 0f, 0.64f, h, Shaders.GLASS).apply {
+                radius = 0.028f
+                color = floatArrayOf(0f, 0f, 0f, 0.38f)
                 blocks = false
             })
-            val startY = (lines.size - 1) * 0.045f / 2f
-            lines.forEachIndexed { idx, line ->
-                label(debugOverlay, line, 0f, startY - idx * 0.045f, 0.029f, 550, 56f).z = 0.006f
+            val startY = (compact.size - 1) * 0.028f / 2f
+            compact.forEachIndexed { idx, line ->
+                label(debugOverlay, line, 0f, startY - idx * 0.028f, 0.017f, 550, 34f).z = 0.006f
             }
         }
         debugOverlay.visible = true
@@ -1437,6 +1427,15 @@ class Scene(
         }
         handNow[0] = oneEuroX.filter((tips[0] + tips[2]) / 2, dt)
         handNow[1] = oneEuroY.filter((tips[1] + tips[3]) / 2, dt)
+        if (hasHandJoints) {
+            val jk = 1f - exp(-dt * 18f)
+            if (!hasSmoothJoints) {
+                handJoints.copyInto(smoothJoints)
+                hasSmoothJoints = true
+            } else {
+                for (j in smoothJoints.indices) smoothJoints[j] += (handJoints[j] - smoothJoints[j]) * jk
+            }
+        }
         val now = SystemClock.uptimeMillis()
         if (!handPressed) {
             if (closeness < 0.55f) {
@@ -1461,8 +1460,8 @@ class Scene(
         } else toWorld(handNow[0] + handShift[0], handNow[1] + handShift[1], ray)
     }
 
-    /** World direction from view-angle tangents using capture-time head pose when valid. */
-    private fun toWorld(x: Float, y: Float, out: FloatArray, basis: FloatArray = if (handCapturePoseValid) handCapturePose else headNow) {
+    /** World direction from view-angle tangents; uses stable headNow unless ARCore capture pose is active. */
+    private fun toWorld(x: Float, y: Float, out: FloatArray, basis: FloatArray = if (room.active && handCapturePoseValid) handCapturePose else headNow) {
         val n = hypot(hypot(x, y), 1f)
         for (i in 0..2) out[i] = (basis[i] * x + basis[4 + i] * y - basis[8 + i]) / n
     }
@@ -1520,6 +1519,7 @@ class Scene(
     fun handGone() {
         handSeen = false
         hasHandJoints = false
+        hasSmoothJoints = false
         oneEuroX.reset()
         oneEuroY.reset()
         handCapturePoseValid = false
@@ -1932,7 +1932,20 @@ class Scene(
             minimapTick = now
             buildMinimap()
         }
-        debugOverlay.visible = prefs.diagnostics && !scanning && debugOverlayText.isNotEmpty()
+        debugOverlay.visible = prefs.devTools && prefs.diagnostics && !scanning && debugOverlayText.isNotEmpty()
+        for (win in windows) {
+            val pill = win.panel.elements.firstOrNull { it.grab } ?: continue
+            val nextState = WindowBar.resolveState(
+                pinned = win.pinned,
+                dragging = isDown && pressed?.panel === win.panel && pressed?.element?.grab == true,
+                armed = isDown && pressed?.panel === win.panel && pressed?.element?.grab == true,
+                hovered = hit?.panel === win.panel && hit?.element?.grab == true,
+            )
+            if (nextState != win.barState) {
+                win.barState = nextState
+                pill.color = WindowBar.pillColor(nextState, highContrast = prefs.highContrast)
+            }
+        }
         home.visible = homeVisible && !scanning
         tabs.visible = home.visible && !immersionMode.hideChrome
         status.visible = home.visible && !immersionMode.hideChrome
@@ -2035,20 +2048,20 @@ class Scene(
         if (wallAlpha > 0.02f) drawWalls(viewProj)
         Gl.bind(0, environment.texture)
         for (panel in panels().asReversed()) for (e in panel.elements) drawElement(panel, e)
-        if (prefs.calibrationGrid) drawCalibrationGrid(viewProj, head)
+        if (prefs.devTools && prefs.calibrationGrid) drawCalibrationGrid(viewProj, head)
         drawPointer()
     }
 
-    /** Per-eye lens alignment / distortion calibration grid (Wave A+ review gate). */
+    /** Subtle per-eye lens alignment grid (strictly Developer Tools only). */
     private fun drawCalibrationGrid(viewProj: FloatArray, head: FloatArray) {
         quad.use()
         glUniformMatrix4fv(quad["uViewProj"], 1, false, viewProj, 0)
         glUniform1i(quad["uMode"], Shaders.SOLID)
         glUniform1f(quad["uPad"], 0.002f)
         glUniform1f(quad["uHover"], 0f)
-        glUniform1f(quad["uAlpha"], 0.85f)
-        glUniform1f(quad["uRadius"], 0.004f)
-        glUniform4f(quad["uColor"], 0.35f, 0.92f, 1.0f, 0.85f)
+        glUniform1f(quad["uAlpha"], 0.45f)
+        glUniform1f(quad["uRadius"], 0.003f)
+        glUniform4f(quad["uColor"], 0.72f, 0.90f, 1.0f, 0.45f)
         val dist = 2.0f
         Matrix.setIdentityM(gridTmpM, 0)
         Matrix.translateM(gridTmpM, 0, eye[0], eye[1], eye[2])
@@ -2140,66 +2153,112 @@ class Scene(
             drawUnit()
         }
         if (handSeen && !headGaze && inputArbiter.allowsHandRay()) drawHandRay(t)
-        if (handSeen) {
-            if (prefs.articulatedHand && hasHandJoints && !environment.reducedEffects) drawHandSkeleton(t)
-            drawFingertips(t, tips, closeness)
+        if (handSeen && prefs.articulatedHand && hasSmoothJoints) {
+            drawGlassHandMesh(t, closeness)
         }
-        if (hand2Seen) drawFingertips(t, tips2, hand2Closeness)
     }
 
-    /** Renders MediaPipe's 21-landmark articulated bone overlay when thermal headroom allows. */
-    private fun drawHandSkeleton(depth: Float) {
-        val t = if (environment.realWorld) 20f else depth
+    /**
+     * Smooth transparent Vision Pro-style frosted glass hand mesh built from camera-facing
+     * billboarded capsules (zero floating dots, zero edge-on flicker).
+     */
+    private fun drawGlassHandMesh(depth: Float, close: Float) {
+        val t = if (environment.realWorld) 20f else depth.coerceIn(0.45f, 2.2f)
         quad.use()
         glUniform1i(quad["uMode"], Shaders.SOLID)
-        glUniform1f(quad["uPad"], 0.002f)
+        glUniform1f(quad["uPad"], 0.004f)
         glUniform1f(quad["uHover"], 0f)
-        glUniform1f(quad["uAlpha"], 0.72f)
-        glUniform4f(quad["uColor"], 0.45f, 0.85f, 1.0f, 0.72f)
-        for ((i0, i1) in HandSkeleton.BONES) {
-            toWorld(handJoints[i0 * 2], handJoints[i0 * 2 + 1], skelA)
-            toWorld(handJoints[i1 * 2], handJoints[i1 * 2 + 1], skelB)
+        glUniform1f(quad["uAlpha"], 1f)
+
+        // Draw a soft translucent palm cushion spanning wrist(0), indexMCP(5), middleMCP(9), pinkyMCP(17).
+        toWorld(smoothJoints[0], smoothJoints[1], skelA)
+        toWorld(smoothJoints[18], smoothJoints[19], skelB)
+        val px = eye[0] + (skelA[0] * 0.45f + skelB[0] * 0.55f) * t
+        val py = eye[1] + (skelA[1] * 0.45f + skelB[1] * 0.55f) * t
+        val pz = eye[2] + (skelA[2] * 0.45f + skelB[2] * 0.55f) * t
+        val dx = px - eye[0]; val dy = py - eye[1]; val dz = pz - eye[2]
+        val palmDist = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-4f)
+        val palmSpan = t * 0.072f
+        Matrix.setIdentityM(model, 0)
+        Matrix.translateM(model, 0, px, py, pz)
+        Matrix.rotateM(model, 0, deg(atan2(-dx / palmDist, -dz / palmDist)), 0f, 1f, 0f)
+        Matrix.rotateM(model, 0, deg(asin((dy / palmDist).coerceIn(-1f, 1f))), 1f, 0f, 0f)
+        glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+        glUniform4f(quad["uColor"], 0.94f, 0.97f, 1.0f, 0.16f)
+        glUniform2f(quad["uSize"], palmSpan * 1.15f, palmSpan * 1.25f)
+        glUniform1f(quad["uRadius"], palmSpan * 0.55f)
+        drawUnit()
+
+        // Draw smooth camera-facing tapered capsule segments for every finger/palm bone.
+        for ((bIdx, bone) in HandSkeleton.BONES.withIndex()) {
+            val i0 = bone.first; val i1 = bone.second
+            toWorld(smoothJoints[i0 * 2], smoothJoints[i0 * 2 + 1], skelA)
+            toWorld(smoothJoints[i1 * 2], smoothJoints[i1 * 2 + 1], skelB)
             val ax = eye[0] + skelA[0] * t; val ay = eye[1] + skelA[1] * t; val az = eye[2] + skelA[2] * t
             val bx = eye[0] + skelB[0] * t; val by = eye[1] + skelB[1] * t; val bz = eye[2] + skelB[2] * t
-            val vx = bx - ax; val vy = by - ay; val vz = bz - az
-            val len = kotlin.math.sqrt(vx * vx + vy * vy + vz * vz)
-            if (len < 1e-4f) continue
-            val yawDeg = deg(atan2(-vx / len, -vz / len))
-            val pitchDeg = deg(asin((vy / len).coerceIn(-1f, 1f)))
-            Matrix.setIdentityM(model, 0)
-            Matrix.translateM(model, 0, (ax + bx) * 0.5f, (ay + by) * 0.5f, (az + bz) * 0.5f)
-            Matrix.rotateM(model, 0, yawDeg, 0f, 1f, 0f)
-            Matrix.rotateM(model, 0, pitchDeg, 1f, 0f, 0f)
-            Matrix.rotateM(model, 0, -90f, 1f, 0f, 0f)
-            val w = t * 0.0055f
-            glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
-            glUniform2f(quad["uSize"], w, len)
-            glUniform1f(quad["uRadius"], w * 0.5f)
-            drawUnit()
+            val isPinchFinger = i1 == 4 || i1 == 8 || bIdx in 0..7
+            val thickness = t * if (i0 == 0) 0.022f else if (isPinchFinger) 0.017f else 0.014f
+            if (isPinchFinger && close > 0.7f) {
+                glUniform4f(quad["uColor"], 0.62f, 0.96f, 0.78f, 0.36f)
+            } else {
+                glUniform4f(quad["uColor"], 0.95f, 0.98f, 1.0f, if (isPinchFinger) 0.25f else 0.19f)
+            }
+            drawBillboardSegment(ax, ay, az, bx, by, bz, thickness)
         }
     }
 
-    /** Quest-style translucent ray line from the hand side toward the reticle/hit point. */
+    /** Camera-facing quad connecting A->B (never edge-on, zero flicker at any head/hand angle). */
+    private fun drawBillboardSegment(ax: Float, ay: Float, az: Float, bx: Float, by: Float, bz: Float, width: Float) {
+        val mx = (ax + bx) * 0.5f; val my = (ay + by) * 0.5f; val mz = (az + bz) * 0.5f
+        val vx = bx - ax; val vy = by - ay; val vz = bz - az
+        val len = kotlin.math.sqrt(vx * vx + vy * vy + vz * vz)
+        if (len < 1e-4f) return
+        val ux = vx / len; val uy = vy / len; val uz = vz / len
+        // Forward from midpoint toward eye.
+        val fx0 = eye[0] - mx; val fy0 = eye[1] - my; val fz0 = eye[2] - mz
+        // Right = normalize(cross(up=u, fwd=f))
+        var rx = uy * fz0 - uz * fy0
+        var ry = uz * fx0 - ux * fz0
+        var rz = ux * fy0 - uy * fx0
+        val rn = kotlin.math.sqrt(rx * rx + ry * ry + rz * rz)
+        if (rn < 1e-5f) return
+        rx /= rn; ry /= rn; rz /= rn
+        // Re-orthogonalize forward = cross(right, up)
+        val fx = ry * uz - rz * uy
+        val fy = rz * ux - rx * uz
+        val fz = rx * uy - ry * ux
+        model[0] = rx; model[1] = ry; model[2] = rz; model[3] = 0f
+        model[4] = ux; model[5] = uy; model[6] = uz; model[7] = 0f
+        model[8] = fx; model[9] = fy; model[10] = fz; model[11] = 0f
+        model[12] = mx; model[13] = my; model[14] = mz; model[15] = 1f
+        val capLen = len + width * 0.55f
+        glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+        glUniform2f(quad["uSize"], width, capLen)
+        glUniform1f(quad["uRadius"], width * 0.5f)
+        drawUnit()
+    }
+
+    /** Vision-style subtle translucent billboarded ray from hand side toward cursor (zero flicker). */
     private fun drawHandRay(dist: Float) {
         val seg = HandInteraction.buildRaySegment(eye[0], eye[1], eye[2], ray[0], ray[1], ray[2], dist, leftHanded = prefs.leftHanded)
-        Matrix.setIdentityM(model, 0)
-        Matrix.translateM(model, 0, seg.midX, seg.midY, seg.midZ)
-        Matrix.rotateM(model, 0, seg.yawDeg, 0f, 1f, 0f)
-        Matrix.rotateM(model, 0, seg.pitchDeg, 1f, 0f, 0f)
-        Matrix.rotateM(model, 0, -90f, 1f, 0f, 0f)
+        val halfLen = seg.length * 0.5f
+        val dirLen = kotlin.math.sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]).coerceAtLeast(1e-4f)
+        val ox = seg.midX - (ray[0] / dirLen) * halfLen
+        val oy = seg.midY - (ray[1] / dirLen) * halfLen
+        val oz = seg.midZ - (ray[2] / dirLen) * halfLen
+        val ex = seg.midX + (ray[0] / dirLen) * halfLen
+        val ey = seg.midY + (ray[1] / dirLen) * halfLen
+        val ez = seg.midZ + (ray[2] / dirLen) * halfLen
         quad.use()
-        glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
         glUniform1i(quad["uMode"], Shaders.SOLID)
-        val thick = if (isDown) 0.008f else 0.005f
-        glUniform2f(quad["uSize"], thick, seg.length)
-        glUniform1f(quad["uRadius"], thick * 0.5f)
         glUniform1f(quad["uPad"], 0.002f)
         glUniform1f(quad["uHover"], 0f)
-        glUniform1f(quad["uAlpha"], if (hit != null) 0.72f else 0.38f)
-        if (isDown) glUniform4f(quad["uColor"], 0.35f, 0.90f, 0.55f, 0.92f)
-        else if (hit?.element != null) glUniform4f(quad["uColor"], 0.55f, 0.85f, 1f, 0.88f)
-        else glUniform4f(quad["uColor"], 1f, 1f, 1f, 0.55f)
-        drawUnit()
+        glUniform1f(quad["uAlpha"], 1f)
+        val thick = if (isDown) 0.006f else 0.0038f
+        if (isDown) glUniform4f(quad["uColor"], 0.55f, 0.95f, 0.72f, 0.55f)
+        else if (hit?.element != null) glUniform4f(quad["uColor"], 0.90f, 0.96f, 1f, 0.42f)
+        else glUniform4f(quad["uColor"], 1f, 1f, 1f, 0.22f)
+        drawBillboardSegment(ox, oy, oz, ex, ey, ez, thick)
     }
 
     private fun billboard(dir: FloatArray, t: Float) {
@@ -2207,27 +2266,6 @@ class Scene(
         Matrix.translateM(model, 0, eye[0] + dir[0] * t, eye[1] + dir[1] * t, eye[2] + dir[2] * t)
         Matrix.rotateM(model, 0, deg(atan2(-dir[0], -dir[2])), 0f, 1f, 0f)
         Matrix.rotateM(model, 0, deg(asin(dir[1].coerceIn(-1f, 1f))), 1f, 0f, 0f)
-    }
-
-    /** A marker on each fingertip; the selecting thumb and index finger stand out. */
-    private fun drawFingertips(depth: Float, pts: FloatArray, close: Float) {
-        // The camera image sits at infinity; markers must too, so they line up with the finger in both eyes.
-        val t = if (environment.realWorld) 20f else depth
-        for (i in 0 until 10 step 2) {
-            val main = i < 4
-            toWorld(pts[i], pts[i + 1], rayDirScratch)
-            billboard(rayDirScratch, t)
-            glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
-            for (glow in 0..1) {
-                val size = t * (if (main) 0.022f else 0.012f) * if (glow == 0) 1.9f else 1f
-                glUniform1i(quad["uMode"], Shaders.SOLID)
-                if (main && close > 0.97f) glUniform4f(quad["uColor"], 0.35f, 0.9f, 0.5f, if (glow == 0) 0.25f else 0.95f)
-                else glUniform4f(quad["uColor"], 0.45f, 0.75f, 1f, (if (glow == 0) 0.22f else 0.95f) * if (main) 1f else 0.6f)
-                glUniform2f(quad["uSize"], size, size)
-                glUniform1f(quad["uRadius"], size / 2)
-                drawUnit()
-            }
-        }
     }
 
     private fun place(panel: FloatArray, x: Float, y: Float, z: Float, scale: Float) {

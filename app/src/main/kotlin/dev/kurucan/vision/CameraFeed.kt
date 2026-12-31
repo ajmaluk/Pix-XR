@@ -69,6 +69,7 @@ class CameraFeed(
     private var handsFailed = false
     private var statFrames = 0
     private var statHands = 0
+    private var statInferMs = 0L
     private var statSince = 0L
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
@@ -305,7 +306,10 @@ class CameraFeed(
             }
         try {
             val detector = landmarker ?: create().also { landmarker = it }
-            handle(detector.detectForVideo(BitmapImageBuilder(target).build(), now), project)
+            val t0 = SystemClock.uptimeMillis()
+            val result = detector.detectForVideo(BitmapImageBuilder(target).build(), now)
+            statInferMs += SystemClock.uptimeMillis() - t0
+            handle(result, project)
         } catch (e: Exception) {
             Log.e("Pix", "hand tracking", e)
             handsFailed = true
@@ -429,10 +433,12 @@ class CameraFeed(
     private fun stats(gap: Float?) {
         val now = SystemClock.uptimeMillis()
         if (now - statSince < 1000) return
-        Log.i("Pix", "hand: frames=$statFrames seen=$statHands gap=${gap?.let { "%.2f".format(it) } ?: "-"} palm=${"%.2f".format(lastPalm)}")
+        val avgMs = if (statFrames > 0) statInferMs / statFrames else 0L
+        Log.i("Pix", "hand: frames=$statFrames seen=$statHands avgMs=$avgMs gap=${gap?.let { "%.2f".format(it) } ?: "-"} palm=${"%.2f".format(lastPalm)}")
         statSince = now
         statFrames = 0
         statHands = 0
+        statInferMs = 0L
     }
 
     private fun create(): HandLandmarker {
@@ -457,8 +463,8 @@ class CameraFeed(
     }
 
     private companion object {
-        const val DETECT_W = 640
-        const val DETECT_H = 480
+        const val DETECT_W = 384
+        const val DETECT_H = 288
         val TIPS = intArrayOf(4, 8, 12, 16, 20)
         val PALM = listOf(0 to 5, 0 to 17, 5 to 17, 0 to 9)
     }

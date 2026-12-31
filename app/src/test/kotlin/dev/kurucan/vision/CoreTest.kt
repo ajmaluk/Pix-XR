@@ -57,7 +57,7 @@ class CoreTest {
         assertEquals("D", log.toString())
         gap(0.6f, 0.6f)
         assertEquals("DU", log.toString())
-        gap(0.2f, 0.2f); repeat(14) { p.lost() }
+        gap(0.2f, 0.2f); repeat(PinchDetector.LOSS_TOLERANCE_DOWN) { p.lost() }
         // Safe-cancel: tracking loss while pinched must CANCEL (C), never click/onPinchUp (U).
         assertEquals("DUDCL", log.toString())
     }
