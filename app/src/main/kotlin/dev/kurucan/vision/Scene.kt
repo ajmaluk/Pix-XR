@@ -81,6 +81,8 @@ class Scene(
     private val thumbnails = IntArray(3)
 
     private val windows = ArrayList<AppWindow>()
+    private val windowLifecycle = WindowLifecycle(maxWindows = MAX_WINDOWS)
+    private var palmSummonFired = false
     private var focused: AppWindow? = null
     private var homeVisible = true
     private var waiting: AppEntry? = null
@@ -466,7 +468,7 @@ class Scene(
             return
         }
         // No window is ever closed automatically, so unsaved work isn't lost.
-        if (windows.size >= MAX_WINDOWS) {
+        if (!windowLifecycle.canOpen(windows.size)) {
             toast("Up to $MAX_WINDOWS windows can be open. Close one first")
             return
         }
@@ -490,9 +492,9 @@ class Scene(
     private fun arrange() {
         val center = home.yaw
         fun yawOf(w: AppWindow) = deg(atan2(-(w.panel.targetPos[0] - eye[0]), -(w.panel.targetPos[2] - eye[2])))
-        val taken = windows.filter { it.movedByUser }.map(::yawOf).toMutableList()
+        val taken = windows.filter { it.movedByUser || it.pinned }.map(::yawOf).toMutableList()
         for (w in windows.asReversed()) {
-            if (w.movedByUser) continue
+            if (w.movedByUser || w.pinned) continue
             // Don't open on top of a manually placed window; use the nearest free direction.
             val yaw = center + (floatArrayOf(0f, 45f, -45f, 90f, -90f).firstOrNull { o -> taken.none { abs(angle(it - center - o)) < 38f } } ?: 0f)
             taken += yaw
@@ -549,6 +551,12 @@ class Scene(
                     win.pinned = !win.pinned
                     toast(if (win.pinned) "Window pinned" else "Window unpinned")
                     buildWindow(win)
+                },
+                Triple(Glyph.HIDE, win.hidden) {
+                    setWindowHidden(win, true)
+                },
+                Triple(Glyph.SUMMON, false) {
+                    summonWindow(win)
                 },
             )
             val bSize = 0.105f
@@ -669,17 +677,77 @@ class Scene(
         buildWindow(win)
     }
 
-    /** Lines up all windows on an arc in front of the gaze direction. */
+    /** Lines up all unpinned windows on an arc in front of the gaze direction. */
     private fun gather() {
         exitCinema(false)
         if (windows.isEmpty()) return
         val yaw = deg(atan2(headNow[8], headNow[10]))
         for (p in listOf(home, status)) { p.yaw = yaw; p.targetYaw = yaw }
         tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
-        windows.forEach { it.movedByUser = false }
+        windows.forEach { if (!it.pinned) { it.movedByUser = false; if (it.hidden) setWindowHidden(it, false) } }
         arrange()
         setHome(false)
         toast("Windows gathered in front of you")
+    }
+
+    /** Brings [win] straight to the user's current head pose in under 1 second. */
+    fun summonWindow(win: AppWindow) {
+        if (win.closed) return
+        if (win.hidden) setWindowHidden(win, false)
+        val yaw = deg(atan2(headNow[8], headNow[10]))
+        val pitch = deg(asin((-headNow[9]).coerceIn(-1f, 1f)))
+        val pose = windowLifecycle.computeSummonPose(eye[0], eye[1], eye[2], yaw, pitch)
+        win.panel.targetPos[0] = pose.x
+        win.panel.targetPos[1] = pose.y
+        win.panel.targetPos[2] = pose.z
+        win.panel.targetYaw = pose.yawDeg
+        win.panel.targetPitch = pose.pitchDeg
+        win.panel.targetScale = pose.scale
+        win.panel.settle()
+        win.distance = pose.distanceM
+        win.movedByUser = true
+        win.worldLocked = true
+        focused = win
+        setHome(false)
+        toast("Summoned ${win.app.label}")
+    }
+
+    /** Hides or shows a window while preserving its virtual display and app state. */
+    fun setWindowHidden(win: AppWindow, hide: Boolean) {
+        if (win.closed || win.hidden == hide) return
+        win.hidden = hide
+        if (hide) {
+            if (pressed?.panel === win.panel) cancelInteraction("window_hidden")
+            shell.call { it.setSurface(win.displayId, null) }
+            if (focused === win) focused = windows.lastOrNull { !it.hidden && !it.closed }
+            toast("Hidden ${win.app.label}. Use wrist menu or minimap to show")
+        } else {
+            shell.call { it.setSurface(win.displayId, win.surface) }
+            focused = win
+            setHome(false)
+        }
+    }
+
+    fun reopenLastClosed() {
+        val last = windowLifecycle.popLastClosed() ?: run {
+            toast("No recently closed window")
+            return
+        }
+        val entry = apps.firstOrNull { it.component == last.component } ?: run {
+            toast("App not found: ${last.label}")
+            return
+        }
+        open(entry)
+    }
+
+    fun cycleFocus(step: Int) {
+        val visible = windows.filter { !it.hidden && !it.closed }
+        if (visible.isEmpty()) return
+        val cur = visible.indexOf(focused).takeIf { it >= 0 } ?: 0
+        val next = visible[(cur + step + visible.size) % visible.size]
+        focused = next
+        setHome(false)
+        toast("Focused: ${next.app.label}")
     }
 
     private fun openWrist() {
@@ -701,6 +769,13 @@ class Scene(
         val real = prefs.environment == Environment.CAMERA
         val items = buildList {
             add(Triple(Glyph.APPS, "Home") { if (windows.isNotEmpty()) setHome(!homeVisible) })
+            if (windows.isNotEmpty()) add(Triple(Glyph.SUMMON, "Summon") {
+                val target = focused ?: windows.lastOrNull()
+                if (target != null) summonWindow(target)
+            })
+            if (windowLifecycle.peekClosed().isNotEmpty() && windows.size < MAX_WINDOWS) {
+                add(Triple(Glyph.ROTATE, "Reopen") { reopenLastClosed() })
+            }
             add(Triple(Glyph.ARRANGE, "Gather") { gather() })
             add(Triple(Glyph.RECENTER, "Recenter") { host.recenter() })
             if (real) add(Triple(Glyph.IMMERSE, "Immersion $immersion%") {
@@ -803,6 +878,9 @@ class Scene(
             win.touchCancel()
         }
         if (cinema === win) exitCinema(false)
+        windowLifecycle.recordClosed(
+            WindowLifecycle.ClosedRecord(win.app.component, win.app.label, win.app.landscape, SystemClock.uptimeMillis()),
+        )
         hit = null
         win.markClosed()
         host.closeWindow(win)
@@ -985,10 +1063,21 @@ class Scene(
         // If an open palm faces the user for a moment, the wrist menu opens.
         val now = SystemClock.uptimeMillis()
         if (prefs.wristMenu && !scanning && !isDown && palm > 0.5f && close < 0.35f) {
-            if (palmSince == 0L) palmSince = now
-            else if (now - palmSince > 450 && !wrist.visible) openWrist()
+            if (palmSince == 0L) {
+                palmSince = now
+                palmSummonFired = false
+            } else if (now - palmSince > 450 && !wrist.visible) {
+                openWrist()
+            } else if (now - palmSince > 1400 && !palmSummonFired && windows.isNotEmpty()) {
+                palmSummonFired = true
+                wrist.visible = false
+                (focused ?: windows.lastOrNull())?.let(::summonWindow)
+            }
             if (wrist.visible) wristUntil = maxOf(wristUntil, now + 2500)
-        } else palmSince = 0L
+        } else {
+            palmSince = 0L
+            palmSummonFired = false
+        }
         if (!handSeen) {
             handSeen = true
             handFresh = true
@@ -1405,7 +1494,7 @@ class Scene(
         }
         for (p in listOf(home, tabs, status, debugOverlay, toast, scan, wrist)) p.update(ease, eye)
         for (w in windows) {
-            w.panel.visible = !homeVisible && !scanning && (cinema == null || cinema === w)
+            w.panel.visible = !homeVisible && !scanning && !w.hidden && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)
             w.updateTexture()
             w.panel.elements.firstOrNull { it.window != null }?.let {
