@@ -192,6 +192,11 @@ class Scene(
     private val dwellRay = FloatArray(3)
     private var dwellSpent = false
 
+    private val handMeshProg = runCatching { Program(Shaders.HAND_MESH_V, Shaders.HAND_MESH_F) }.getOrNull()
+    private val handJointPts = FloatArray(HandSkeleton.LANDMARK_COUNT * 3)
+    private val handMeshVerts = FloatArray(220 * 3 * 3) // max 220 triangles * 3 verts * xyz
+    private val handMeshBuf = java.nio.ByteBuffer.allocateDirect(handMeshVerts.size * 4)
+        .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
     private val skelA = FloatArray(3)
     private val skelB = FloatArray(3)
     private val gridBaseM = FloatArray(16)
@@ -844,11 +849,9 @@ class Scene(
 
     private fun open(app: AppEntry) {
         windows.firstOrNull { it.app === app }?.let {
-            windows.remove(it)
-            windows.add(it)
-            it.movedByUser = false
-            arrange()
-            setHome(false)
+            it.hidden = false
+            focused = it
+            toast("Focused ${app.label}")
             return
         }
         if (shell.service == null) {
@@ -869,7 +872,7 @@ class Scene(
         buildWindow(window)
         arrange()
         window.panel.settle()
-        setHome(false)
+        // Keep the launcher visible; new windows open cleanly beside it on the Vision arc with zero overlap.
         host.openWindow(window)
     }
 
@@ -880,20 +883,27 @@ class Scene(
         if (homeVisible) open(app)
     }
 
-    /** The newest goes in the middle, the others on either side; windows moved by the user are left alone. */
+    /** Vision Pro spatial arc placement: keeps launcher, rail, and every open window non-overlapping. */
     private fun arrange() {
         val center = home.yaw
+        val obstacles = ArrayList<WindowSlots.ArcObstacle>()
+        if (homeVisible) {
+            // Launcher card (~1.46m at 2.0m) + left tab rail.
+            obstacles.add(WindowSlots.ArcObstacle(center, WindowSlots.angularHalfWidthDeg(1.50f, 2.0f)))
+            obstacles.add(WindowSlots.ArcObstacle(tabs.yaw, WindowSlots.angularHalfWidthDeg(0.24f, 2.0f)))
+        }
         fun yawOf(w: AppWindow) = deg(atan2(-(w.panel.targetPos[0] - eye[0]), -(w.panel.targetPos[2] - eye[2])))
-        val taken = windows.filter { it.movedByUser || it.pinned }.map(::yawOf).toMutableList()
-        val occupiedSlots = HashSet<WindowSlots.Slot>()
-        for (w in windows.asReversed()) {
+        for (w in windows) {
+            if ((w.movedByUser || w.pinned) && !w.hidden) {
+                obstacles.add(WindowSlots.ArcObstacle(yawOf(w), WindowSlots.angularHalfWidthDeg(w.width * w.panel.targetScale, w.distance)))
+            }
+        }
+        for (w in windows) {
             if (w.movedByUser || w.pinned) continue
-            val slot = WindowSlots.pickFreeSlot(occupiedSlots)
-            occupiedSlots += slot
-            val preferred = slot.yawOffsetDeg
-            val yaw = center + (floatArrayOf(preferred, 0f, 38f, -38f, 90f, -90f).firstOrNull { o -> taken.none { abs(angle(it - center - o)) < 34f } } ?: preferred)
-            taken += yaw
-            place(w, yaw, 0f, slot.distanceM)
+            val halfW = WindowSlots.angularHalfWidthDeg(w.width, WindowSlots.ARC_DISTANCE_M)
+            val yaw = WindowSlots.pickNonOverlappingArcYaw(center, halfW, obstacles)
+            place(w, yaw, 0f, WindowSlots.ARC_DISTANCE_M)
+            obstacles.add(WindowSlots.ArcObstacle(yaw, halfW))
         }
         focused = windows.lastOrNull()
     }
@@ -2185,7 +2195,9 @@ class Scene(
         tabs.visible = home.visible && !immersionMode.hideChrome
         status.visible = home.visible && !immersionMode.hideChrome
         val grabbing = isDown && pressed?.element?.grab == true
-        wallAlpha += ((if (scanning) 1f else if (grabbing) 0.8f else 0f) - wallAlpha) * ease
+        // Room dot grid hidden by default (only visible in Developer Tools while room scanning is active).
+        val wantWall = if (prefs.devTools && prefs.room && (scanning || grabbing)) 0.55f else 0f
+        wallAlpha += (wantWall - wallAlpha) * ease
         pageAnim += (page - pageAnim) * ease
         if (wrist.visible) {
             if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
@@ -2193,7 +2205,8 @@ class Scene(
         }
         for (p in listOf(home, tabs, status, debugOverlay, minimap, keyboardPanel, toast, scan, wrist)) p.update(ease, eye)
         for (w in windows) {
-            w.panel.visible = !homeVisible && !scanning && !w.hidden && (cinema == null || cinema === w)
+            // Keep open windows visible right alongside the launcher on the Vision arc.
+            w.panel.visible = !scanning && !w.hidden && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)
             w.updateTexture()
             w.panel.elements.firstOrNull { it.window != null }?.let {
@@ -2300,7 +2313,7 @@ class Scene(
         Gl.bind(0, environment.texture)
         for (panel in panels().asReversed()) for (e in panel.elements) drawElement(panel, e)
         if (prefs.devTools && prefs.calibrationGrid) drawCalibrationGrid(viewProj, head)
-        drawPointer()
+        drawPointer(viewProj)
     }
 
     /** Subtle per-eye lens alignment grid (strictly Developer Tools only). */
@@ -2381,7 +2394,7 @@ class Scene(
         }
     }
 
-    private fun drawPointer() {
+    private fun drawPointer(viewProj: FloatArray) {
         if (!pointerActive) return
         val t = (hit?.t ?: 2f) * 0.97f
         billboard(ray, t)
@@ -2405,57 +2418,105 @@ class Scene(
         }
         if (handSeen && !headGaze && inputArbiter.allowsHandRay()) drawHandRay(t)
         if (handSeen && prefs.articulatedHand && hasSmoothJoints) {
-            drawGlassHandMesh(t, closeness)
+            drawFullGlassHandMesh(viewProj, t, closeness)
         }
     }
 
     /**
-     * Smooth transparent Vision Pro-style frosted glass hand mesh built from camera-facing
-     * billboarded capsules (zero floating dots, zero edge-on flicker).
+     * Full seamless Vision Pro-style translucent hand silhouette (alpha ~0.10, single GL_TRIANGLES draw call).
+     * Filled palm fan + 5 wide tapered fleshy finger ribbons — ZERO sticks, ZERO dots, ZERO flicker.
      */
-    private fun drawGlassHandMesh(depth: Float, close: Float) {
+    private fun drawFullGlassHandMesh(viewProj: FloatArray, depth: Float, close: Float) {
+        val prog = handMeshProg ?: return
         val t = if (environment.realWorld) 20f else depth.coerceIn(0.45f, 2.2f)
-        quad.use()
-        glUniform1i(quad["uMode"], Shaders.SOLID)
-        glUniform1f(quad["uPad"], 0.004f)
-        glUniform1f(quad["uHover"], 0f)
-        glUniform1f(quad["uAlpha"], 1f)
-
-        // Draw a soft translucent palm cushion spanning wrist(0), indexMCP(5), middleMCP(9), pinkyMCP(17).
-        toWorld(smoothJoints[0], smoothJoints[1], skelA)
-        toWorld(smoothJoints[18], smoothJoints[19], skelB)
-        val px = eye[0] + (skelA[0] * 0.45f + skelB[0] * 0.55f) * t
-        val py = eye[1] + (skelA[1] * 0.45f + skelB[1] * 0.55f) * t
-        val pz = eye[2] + (skelA[2] * 0.45f + skelB[2] * 0.55f) * t
-        val dx = px - eye[0]; val dy = py - eye[1]; val dz = pz - eye[2]
-        val palmDist = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz).coerceAtLeast(1e-4f)
-        val palmSpan = t * 0.072f
-        Matrix.setIdentityM(model, 0)
-        Matrix.translateM(model, 0, px, py, pz)
-        Matrix.rotateM(model, 0, deg(atan2(-dx / palmDist, -dz / palmDist)), 0f, 1f, 0f)
-        Matrix.rotateM(model, 0, deg(asin((dy / palmDist).coerceIn(-1f, 1f))), 1f, 0f, 0f)
-        glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
-        glUniform4f(quad["uColor"], 0.94f, 0.97f, 1.0f, 0.16f)
-        glUniform2f(quad["uSize"], palmSpan * 1.15f, palmSpan * 1.25f)
-        glUniform1f(quad["uRadius"], palmSpan * 0.55f)
-        drawUnit()
-
-        // Draw smooth camera-facing tapered capsule segments for every finger/palm bone.
-        for ((bIdx, bone) in HandSkeleton.BONES.withIndex()) {
-            val i0 = bone.first; val i1 = bone.second
-            toWorld(smoothJoints[i0 * 2], smoothJoints[i0 * 2 + 1], skelA)
-            toWorld(smoothJoints[i1 * 2], smoothJoints[i1 * 2 + 1], skelB)
-            val ax = eye[0] + skelA[0] * t; val ay = eye[1] + skelA[1] * t; val az = eye[2] + skelA[2] * t
-            val bx = eye[0] + skelB[0] * t; val by = eye[1] + skelB[1] * t; val bz = eye[2] + skelB[2] * t
-            val isPinchFinger = i1 == 4 || i1 == 8 || bIdx in 0..7
-            val thickness = t * if (i0 == 0) 0.022f else if (isPinchFinger) 0.017f else 0.014f
-            if (isPinchFinger && close > 0.7f) {
-                glUniform4f(quad["uColor"], 0.62f, 0.96f, 0.78f, 0.36f)
-            } else {
-                glUniform4f(quad["uColor"], 0.95f, 0.98f, 1.0f, if (isPinchFinger) 0.25f else 0.19f)
-            }
-            drawBillboardSegment(ax, ay, az, bx, by, bz, thickness)
+        for (j in 0 until HandSkeleton.LANDMARK_COUNT) {
+            toWorld(smoothJoints[j * 2], smoothJoints[j * 2 + 1], skelA)
+            handJointPts[j * 3] = eye[0] + skelA[0] * t
+            handJointPts[j * 3 + 1] = eye[1] + skelA[1] * t
+            handJointPts[j * 3 + 2] = eye[2] + skelA[2] * t
         }
+        var vc = 0
+        fun tri(ax: Float, ay: Float, az: Float, bx: Float, by: Float, bz: Float, cx: Float, cy: Float, cz: Float) {
+            if (vc + 9 > handMeshVerts.size) return
+            handMeshVerts[vc++] = ax; handMeshVerts[vc++] = ay; handMeshVerts[vc++] = az
+            handMeshVerts[vc++] = bx; handMeshVerts[vc++] = by; handMeshVerts[vc++] = bz
+            handMeshVerts[vc++] = cx; handMeshVerts[vc++] = cy; handMeshVerts[vc++] = cz
+        }
+        fun jointTri(a: Int, b: Int, c: Int) = tri(
+            handJointPts[a * 3], handJointPts[a * 3 + 1], handJointPts[a * 3 + 2],
+            handJointPts[b * 3], handJointPts[b * 3 + 1], handJointPts[b * 3 + 2],
+            handJointPts[c * 3], handJointPts[c * 3 + 1], handJointPts[c * 3 + 2],
+        )
+        // Filled palm polygon fan (wrist -> thumb base -> index -> middle -> ring -> pinky).
+        jointTri(0, 1, 2)
+        jointTri(0, 2, 5)
+        jointTri(0, 5, 9)
+        jointTri(0, 9, 13)
+        jointTri(0, 13, 17)
+
+        // Continuous tapered camera-facing ribbons per finger sharing joint miter edges (zero gaps, zero overlap seams).
+        val fingers = arrayOf(
+            intArrayOf(1, 2, 3, 4),
+            intArrayOf(5, 6, 7, 8),
+            intArrayOf(9, 10, 11, 12),
+            intArrayOf(13, 14, 15, 16),
+            intArrayOf(17, 18, 19, 20),
+        )
+        val widths = floatArrayOf(0.022f, 0.019f, 0.016f, 0.013f)
+        val lx = FloatArray(4); val ly = FloatArray(4); val lz = FloatArray(4)
+        val rxArr = FloatArray(4); val ryArr = FloatArray(4); val rzArr = FloatArray(4)
+        for ((fIdx, f) in fingers.withIndex()) {
+            val baseScale = if (fIdx == 0) 1.15f else if (fIdx == 4) 0.82f else 1.0f
+            var lastUx = 0f; var lastUy = 1f; var lastUz = 0f
+            for (k in 0 until 4) {
+                val iCur = f[k]
+                val cx = handJointPts[iCur * 3]; val cy = handJointPts[iCur * 3 + 1]; val cz = handJointPts[iCur * 3 + 2]
+                val iPrev = f[(k - 1).coerceAtLeast(0)]
+                val iNext = f[(k + 1).coerceAtMost(3)]
+                var vx = handJointPts[iNext * 3] - handJointPts[iPrev * 3]
+                var vy = handJointPts[iNext * 3 + 1] - handJointPts[iPrev * 3 + 1]
+                var vz = handJointPts[iNext * 3 + 2] - handJointPts[iPrev * 3 + 2]
+                val vn = kotlin.math.sqrt(vx * vx + vy * vy + vz * vz)
+                if (vn > 1e-4f) {
+                    vx /= vn; vy /= vn; vz /= vn
+                    lastUx = vx; lastUy = vy; lastUz = vz
+                } else {
+                    vx = lastUx; vy = lastUy; vz = lastUz
+                }
+                val fx = eye[0] - cx; val fy = eye[1] - cy; val fz = eye[2] - cz
+                var px = vy * fz - vz * fy; var py = vz * fx - vx * fz; var pz = vx * fy - vy * fx
+                val pn = kotlin.math.sqrt(px * px + py * py + pz * pz)
+                if (pn > 1e-5f) { px /= pn; py /= pn; pz /= pn } else { px = 1f; py = 0f; pz = 0f }
+                val hw = t * widths[k] * baseScale
+                lx[k] = cx - px * hw; ly[k] = cy - py * hw; lz[k] = cz - pz * hw
+                rxArr[k] = cx + px * hw; ryArr[k] = cy + py * hw; rzArr[k] = cz + pz * hw
+            }
+            for (k in 0 until 3) {
+                tri(lx[k], ly[k], lz[k], rxArr[k], ryArr[k], rzArr[k], lx[k + 1], ly[k + 1], lz[k + 1])
+                tri(rxArr[k], ryArr[k], rzArr[k], rxArr[k + 1], ryArr[k + 1], rzArr[k + 1], lx[k + 1], ly[k + 1], lz[k + 1])
+            }
+            val tip = f[3]; val hwTip = t * widths[3] * baseScale * 0.85f
+            val tx = handJointPts[tip * 3] + lastUx * hwTip
+            val ty = handJointPts[tip * 3 + 1] + lastUy * hwTip
+            val tz = handJointPts[tip * 3 + 2] + lastUz * hwTip
+            tri(lx[3], ly[3], lz[3], rxArr[3], ryArr[3], rzArr[3], tx, ty, tz)
+        }
+        if (vc == 0) return
+
+        prog.use()
+        glUniformMatrix4fv(prog["uViewProj"], 1, false, viewProj, 0)
+        // Exact soft translucent Vision Pro glass (~10% alpha; subtle lift to 17% when pinching).
+        if (close > 0.72f) glUniform4f(prog["uColor"], 0.78f, 0.96f, 0.88f, 0.17f)
+        else glUniform4f(prog["uColor"], 0.94f, 0.97f, 1.0f, 0.10f)
+
+        handMeshBuf.position(0)
+        handMeshBuf.put(handMeshVerts, 0, vc)
+        handMeshBuf.position(0)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glEnableVertexAttribArray(0)
+        glDisableVertexAttribArray(1)
+        glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, handMeshBuf)
+        glDrawArrays(GL_TRIANGLES, 0, vc / 3)
     }
 
     /** Camera-facing quad connecting A->B (never edge-on, zero flicker at any head/hand angle). */

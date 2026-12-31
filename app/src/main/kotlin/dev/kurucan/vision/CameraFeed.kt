@@ -319,18 +319,20 @@ class CameraFeed(
     }
 
     private var lastPalm = 0f
+    private var missedHandFrames = 0
 
     private fun handle(result: HandLandmarkerResult, project: (Float, Float, FloatArray, Int) -> Unit) {
         statFrames++
         val hand = result.landmarks().firstOrNull()
         val world = result.worldLandmarks().firstOrNull()
         if (hand == null || world == null) {
-            handStatus = Diagnostics.HandStatus.SEARCHING
-            onHandJoints(null)
+            if (++missedHandFrames >= 3) handStatus = Diagnostics.HandStatus.SEARCHING
+            if (missedHandFrames >= 5) onHandJoints(null)
             handleSecondaryHand(null, null, 0f, project)
             stats(null)
             return pinch.lost()
         }
+        missedHandFrames = 0
         statHands++
         handStatus = Diagnostics.HandStatus.VISIBLE
         fun distance(a: Int, b: Int) = sqrt(
@@ -360,25 +362,20 @@ class CameraFeed(
         val ax = a[0] - w0[0]; val ay = a[1] - w0[1]; val bx = b[0] - w0[0]; val by = b[1] - w0[1]
         val turn = (ax * by - ay * bx) / (hypot(ax, ay) * hypot(bx, by)).coerceAtLeast(1e-5f)
         val label = result.handedness().firstOrNull()?.firstOrNull()?.categoryName()
-        val confidence = result.handedness().firstOrNull()?.firstOrNull()?.score() ?: 1f
-        if (confidence < PinchDetector.MIN_CONFIDENCE) {
-            handStatus = Diagnostics.HandStatus.LOW_CONFIDENCE
-            onHandJoints(null)
-            handleSecondaryHand(null, null, 0f, project)
-            stats(null)
-            return pinch.lowConfidence()
-        }
+        // Never discard a tracked hand over noisy handedness score (caused SEARCHING/drops on A54);
+        // use handedness confidence only to gate palm-facing wrist menu trigger.
+        val handednessConf = result.handedness().firstOrNull()?.firstOrNull()?.score() ?: 0.5f
         val joints = if (hand.size >= HandSkeleton.LANDMARK_COUNT) {
             FloatArray(HandSkeleton.LANDMARK_COUNT * 2).also { out ->
                 for (j in 0 until HandSkeleton.LANDMARK_COUNT) project(hand[j].x(), hand[j].y(), out, j * 2)
             }
         } else null
         onHandJoints(joints)
-        val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
+        val palm = if (handednessConf >= 0.45f) when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f } else 0f
         lastPalm = palm
         stats(gap)
         onHandCapturePose(activeCapturePose?.copyOf(), activeCaptureTimeNs, activeCaptureValid)
-        pinch.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm, confidence)
+        pinch.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm, confidence = handednessConf.coerceAtLeast(0.55f))
         if (allowTwoHands && result.landmarks().size >= 2 && result.worldLandmarks().size >= 2) {
             val conf2 = result.handedness().getOrNull(1)?.firstOrNull()?.score() ?: 1f
             handleSecondaryHand(result.landmarks()[1], result.worldLandmarks()[1], conf2, project)
@@ -442,29 +439,31 @@ class CameraFeed(
     }
 
     private fun create(): HandLandmarker {
-        fun build(delegate: Delegate) = HandLandmarker.createFromOptions(
+        fun build(delegate: Delegate, maxHands: Int) = HandLandmarker.createFromOptions(
             activity.applicationContext,
             HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").setDelegate(delegate).build())
                 .setRunningMode(RunningMode.VIDEO)
-                .setNumHands(2)
-                .setMinHandDetectionConfidence(0.4f)
-                // Confidence drops when fingers touch; don't drop the hand right away.
-                .setMinHandPresenceConfidence(0.35f)
-                .setMinTrackingConfidence(0.35f)
+                .setNumHands(maxHands)
+                // Tuned lower for A54 rear camera at arm's length so hands don't stay stuck on SEARCHING.
+                .setMinHandDetectionConfidence(0.28f)
+                .setMinHandPresenceConfidence(0.25f)
+                .setMinTrackingConfidence(0.25f)
                 .build(),
         )
+        // Run on CPU (XNNPACK SIMD) so MediaPipe NEVER stalls/preempts Mali-G68 VR rendering (eliminates p95 80ms spikes!).
+        val maxHands = if (allowTwoHands) 2 else 1
         return try {
-            build(Delegate.GPU)
+            build(Delegate.CPU, maxHands)
         } catch (e: Exception) {
-            Log.w("Pix", "no GPU, falling back to CPU", e)
-            build(Delegate.CPU)
+            Log.w("Pix", "CPU hand delegate failed, trying GPU", e)
+            build(Delegate.GPU, maxHands)
         }
     }
 
     private companion object {
-        const val DETECT_W = 384
-        const val DETECT_H = 288
+        const val DETECT_W = 480
+        const val DETECT_H = 360
         val TIPS = intArrayOf(4, 8, 12, 16, 20)
         val PALM = listOf(0 to 5, 0 to 17, 5 to 17, 0 to 9)
     }

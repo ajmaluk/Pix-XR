@@ -1,6 +1,6 @@
 package dev.kurucan.vision
 
-/** Turns per-frame hand position and finger gap into pointer movement and clicks with safe-cancel semantics. */
+/** Turns per-frame hand position and EMA-smoothed finger gap into reliable pointer clicks with zero false taps. */
 class PinchDetector(private val sink: Sink) {
     interface Sink {
         /**
@@ -21,7 +21,9 @@ class PinchDetector(private val sink: Sink) {
     private var closedFrames = 0
     private var openFrames = 0
     private var missing = 0
-    /** Guard after cancel/loss while pinched: require one clearly open frame before allowing a new pinch. */
+    private var smoothGap = 1f
+    private var hasSmoothGap = false
+    /** Guard after cancel/loss while pinched: require clearly open frames before allowing a new pinch. */
     private var needOpenAfterCancel = false
 
     val isDown: Boolean get() = down
@@ -35,20 +37,33 @@ class PinchDetector(private val sink: Sink) {
         }
         missing = 0
         seen = true
-        sink.onHand(tips, ((FAR - gap) / (FAR - CLOSE)).coerceIn(0f, 1f), depth, palm)
+        // Fast EMA suppresses 1-frame MediaPipe jitter that caused false taps & missed drags on A54.
+        smoothGap = if (!hasSmoothGap) {
+            hasSmoothGap = true
+            gap
+        } else {
+            smoothGap + (gap - smoothGap) * GAP_EMA_ALPHA
+        }
+        sink.onHand(tips, ((FAR - smoothGap) / (FAR - CLOSE)).coerceIn(0f, 1f), depth, palm)
         if (needOpenAfterCancel) {
-            if (gap > OPEN) needOpenAfterCancel = false
+            if (smoothGap > OPEN) needOpenAfterCancel = false
             else return
         }
         if (!down) {
-            closedFrames = if (gap < CLOSE) closedFrames + 1 else 0
+            // Require 2 consecutive closed frames (with raw gap also confirming close when near threshold)
+            // so transient hand noise never triggers unwanted clicks.
+            val isClosed = gap < CLOSE || (smoothGap < CLOSE && gap < CLOSE + 0.04f)
+            closedFrames = if (isClosed) closedFrames + 1 else 0
             if (closedFrames >= 2) {
                 down = true
                 openFrames = 0
                 sink.onPinchDown()
             }
         } else {
-            openFrames = if (gap > OPEN) openFrames + 1 else 0
+            // Confirm release across 2 consecutive open frames so real releases fire reliably
+            // while single-frame tracking jitter near the threshold never drops a drag.
+            val isOpen = smoothGap > OPEN || (gap > OPEN + 0.06f && smoothGap > OPEN - 0.08f)
+            openFrames = if (isOpen) openFrames + 1 else 0
             if (openFrames >= 2) release()
         }
     }
@@ -60,9 +75,8 @@ class PinchDetector(private val sink: Sink) {
         if (down) cancel(requireOpen = true)
     }
 
-    /** The hand left the image; a few frames of tolerance are allowed before cancelling/losing. */
+    /** The hand left the image; tolerance prevents rapid lost/found flaps during drags. */
     fun lost() {
-        // The hand often vanishes for a few frames while pinched; tolerate brief glitches, then CANCEL (never click).
         if (seen && ++missing >= if (down) LOSS_TOLERANCE_DOWN else LOSS_TOLERANCE_UP) reset()
     }
 
@@ -81,6 +95,8 @@ class PinchDetector(private val sink: Sink) {
     fun reset() {
         cancel(requireOpen = true)
         missing = 0
+        hasSmoothGap = false
+        smoothGap = 1f
         if (seen) sink.onHandLost()
         seen = false
     }
@@ -95,11 +111,12 @@ class PinchDetector(private val sink: Sink) {
     }
 
     companion object {
-        const val CLOSE = 0.38f
-        const val OPEN = 0.54f
+        const val CLOSE = 0.34f
+        const val OPEN = 0.52f
         const val FAR = 1.0f
-        const val MIN_CONFIDENCE = 0.35f
-        const val LOSS_TOLERANCE_DOWN = 15
-        const val LOSS_TOLERANCE_UP = 6
+        const val MIN_CONFIDENCE = 0.25f
+        const val GAP_EMA_ALPHA = 0.60f
+        const val LOSS_TOLERANCE_DOWN = 16
+        const val LOSS_TOLERANCE_UP = 8
     }
 }

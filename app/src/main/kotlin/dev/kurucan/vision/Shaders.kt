@@ -303,4 +303,20 @@ void main(){
   vec2 uv = vUv * uUvScale + uUvBias;
   o = vec4(texture(uTex, uv).rgb, uAlpha);
 }"""
+
+    /** Seamless single-pass translucent Vision-style glass hand mesh (palm + fingers, zero sticks/dots). */
+    const val HAND_MESH_V = """#version 300 es
+in vec3 aPos;
+uniform mat4 uViewProj;
+void main(){
+  gl_Position = uViewProj * vec4(aPos, 1.0);
+}"""
+
+    const val HAND_MESH_F = """#version 300 es
+precision mediump float;
+uniform vec4 uColor;
+out vec4 o;
+void main(){
+  o = uColor;
+}"""
 }

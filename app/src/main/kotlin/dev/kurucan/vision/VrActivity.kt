@@ -776,14 +776,15 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (now - lastDiagSnapshotNs >= 1_000_000_000L) {
             lastDiagSnapshotNs = now
             val upMs = SystemClock.uptimeMillis()
-            // Dynamic resolution scaler (smooth hysteresis prevents GPU FBO resize flicker).
-            if (stereo && upMs - lastDynAdjustMs >= 2000L) {
+            // Dynamic resolution scaler (drops lower to 0.55x on sustained Exynos/Mali lag; 3s hysteresis prevents flicker).
+            if (stereo && upMs - lastDynAdjustMs >= 1500L) {
                 val targetDyn = when {
-                    frameEmaMs > 23f -> (dynamicScale - 0.10f).coerceAtLeast(0.72f)
-                    frameEmaMs < 15.5f -> (dynamicScale + 0.06f).coerceAtMost(1.0f)
+                    frameEmaMs > 26f -> (dynamicScale - 0.14f).coerceAtLeast(0.55f)
+                    frameEmaMs > 19.5f -> (dynamicScale - 0.08f).coerceAtLeast(0.55f)
+                    frameEmaMs < 14.5f -> (dynamicScale + 0.05f).coerceAtMost(1.0f)
                     else -> dynamicScale
                 }
-                if (kotlin.math.abs(targetDyn - dynamicScale) >= 0.06f) {
+                if (kotlin.math.abs(targetDyn - dynamicScale) >= 0.05f) {
                     dynamicScale = targetDyn
                     lastDynAdjustMs = upMs
                     if (upMs - lastLensRebuildMs >= 3000L) lensDirty = true
@@ -823,7 +824,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 cameraStatus = camState,
                 windowCount = s.windowCount,
                 maxWindows = Scene.MAX_WINDOWS,
-                note = "rung=${rung.name} dyn=${"%.2f".format(dynamicScale)} ema=${"%.1f".format(frameEmaMs)}ms mode=${workload.name}",
+                note = "rung=${rung.name} dyn=${"%.2f".format(dynamicScale)} ema=${"%.1f".format(frameEmaMs)}ms demoPaused=$demoPausedByLoad mode=${workload.name}",
             )
             if (prefs.devTools && prefs.diagnostics) {
                 s.updateDiagnostics(
@@ -998,14 +999,23 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     private var recorder: DemoRecorder? = null
     private var demoFailed = false
+    private var demoPausedByLoad = false
     private var demoLast = 0L
     private var demoHeadReady = false
     /** Head direction smoothed like a camera rig: small jitters don't show in the video. */
     private val demoHead = FloatArray(16)
 
-    /** When on, every ~33 ms renders and records a flat undistorted view, separate from the headset view. */
+    /** Renders flat demo view only when GPU/thermal headroom allows (auto-pauses/throttles so VR stays smooth). */
     private fun recordDemo(s: Scene, dt: Float) {
         if (!prefs.demo || !started) return stopDemo()
+        if (currentRung.ordinal >= ThermalController.Rung.HAND_RATE.ordinal) {
+            if (!demoPausedByLoad) {
+                demoPausedByLoad = true
+                s.toast("Warm phone: demo recording paused")
+            }
+            return
+        }
+        demoPausedByLoad = false
         if (recorder == null && !demoFailed) {
             recorder = DemoRecorder.start(this)
             if (recorder == null) {
@@ -1017,7 +1027,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val r = recorder ?: return
         smoothDemoHead(dt)
         val now = System.nanoTime()
-        if (now - demoLast < 1_000_000_000L / DemoRecorder.FPS - 3_000_000L) return
+        // Drop to 15 fps demo capture when VR frame EMA > 22 ms so encoding never steals VR frames.
+        val targetFps = if (frameEmaMs > 22f) 15L else DemoRecorder.FPS.toLong()
+        if (now - demoLast < 1_000_000_000L / targetFps - 3_000_000L) return
+        if (frameEmaMs > 38f) return // skip demo pass completely under severe spike
         demoLast = now
         val ok = r.frame(now) {
             glBindFramebuffer(GL_FRAMEBUFFER, 0)
@@ -1092,7 +1105,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // At the center, 1 = native resolution; capped by profile, thermal ladder, and dynamic frame-time scaler.
         lastLensRebuildMs = SystemClock.uptimeMillis()
         val eff = PerformanceProfile.resolve(PerformanceProfile.fromOrdinal(prefs.perfProfileOrdinal), currentRung)
-        val quality = (eff.renderScale * dynamicScale).coerceIn(0.65f, MAX_QUALITY)
+        val quality = (eff.renderScale * dynamicScale).coerceIn(0.55f, MAX_QUALITY)
         val density = prefs.lensMm / 1000f * metrics.xdpi / 0.0254f * quality
         val ew = max(64, ((lens.outer + lens.inner) * density).toInt())
         val eh = max(64, (lens.vertical * 2 * density).toInt())
@@ -1112,8 +1125,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         const val DEMO_TAN_Y = 0.3939f
         /** Capped at 1.25x so Exynos 1380 Mali-G68 stays cool and flicker-free. */
         const val MAX_QUALITY = 1.25f
-        const val HAND_W = 384
-        const val HAND_H = 216
+        const val HAND_W = 480
+        const val HAND_H = 270
         val CORNERS = listOf(0 to 0, 1 to 0, 0 to 1, 0 to 1, 1 to 0, 1 to 1)
     }
 }

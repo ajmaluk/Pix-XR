@@ -126,7 +126,7 @@ class Room(private val context: Context) {
                     depthMode = if (depthOk && depthOcclusionEnabled) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
                 },
             )
-            Log.i(TAG, "ARCore depth supported=$depthOk")
+            Log.i(TAG, "ARCore depth supported=$depthOk (planes are flat-surface estimates only, not object recognition)")
             session = s
             true
         }
