@@ -125,6 +125,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                     status == HeadPoseBuffer.LookupStatus.INTERPOLATED ||
                     status == HeadPoseBuffer.LookupStatus.CLAMPED_RECENT
             },
+            onSecondaryHand = { tips, close, depth, pinched ->
+                post { it.secondaryHandUpdate(tips, close, depth, pinched) }
+            },
         ).also { it.cameraIntrinsics = deviceProfile.camera }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -266,6 +269,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (next == prev) return
         currentRung = next
         camera.applyThermalRung(next)
+        camera.allowTwoHands = !next.envEffectsReduced
         if (next.renderScale != prev.renderScale) lensDirty = true
         post { s ->
             s.environment.reducedEffects = next.envEffectsReduced

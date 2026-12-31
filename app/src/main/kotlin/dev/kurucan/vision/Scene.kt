@@ -137,6 +137,15 @@ class Scene(
     private val handShift = FloatArray(2)
     private var handDepth = 0f
     private var depthAtPress = 0f
+    private var hand2Seen = false
+    private var hand2Closeness = 0f
+    private var hand2Depth = 0f
+    private var hand2Pinched = false
+    private val tips2 = FloatArray(10)
+    private val directTap = HandInteraction.DirectTapDetector()
+    private val twoHandResize = HandInteraction.TwoHandResizeController()
+    private var twoHandTarget: AppWindow? = null
+    private val rayDirScratch = FloatArray(3)
     private val headNow = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val handCapturePose = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private var handCapturePoseValid = false
@@ -993,6 +1002,61 @@ class Scene(
         handSeen = false
         handCapturePoseValid = false
         closeness = 0f
+        if (directTap.cancel() == HandInteraction.TapEvent.CANCEL) {
+            cancelSource(InputArbiter.Source.HAND, "direct_tap_lost")
+        }
+        cancelTwoHandResize()
+    }
+
+    fun secondaryHandUpdate(tips: FloatArray?, close: Float, depth: Float, pinched: Boolean) {
+        if (tips == null) {
+            hand2Seen = false
+            hand2Pinched = false
+            hand2Closeness = 0f
+            cancelTwoHandResize()
+            return
+        }
+        tips.copyInto(tips2)
+        hand2Seen = true
+        hand2Closeness = close
+        hand2Depth = depth
+        val wasPinched = hand2Pinched
+        hand2Pinched = pinched
+        val win = focused
+        if (win != null && !win.pinned && !homeVisible && !scanning && handSeen && handPressed && pinched && !twoHandResize.active) {
+            val h2x = (tips2[0] + tips2[2]) * 0.5f
+            val h2y = (tips2[1] + tips2[3]) * 0.5f
+            val span = HandInteraction.TwoHandResizeController.span(handNow[0], handNow[1], h2x, h2y)
+            if (twoHandResize.begin(span, win.width, win.height, win.clampMeters(0.4f), win.clampMeters(3.5f), win.clampMeters(0.4f), win.clampMeters(3.5f))) {
+                twoHandTarget = win
+                grabController.cancel()
+            }
+        } else if (twoHandResize.active && wasPinched && !pinched) {
+            val target = twoHandTarget
+            val h2x = (tips2[0] + tips2[2]) * 0.5f
+            val h2y = (tips2[1] + tips2[3]) * 0.5f
+            val span = HandInteraction.TwoHandResizeController.span(handNow[0], handNow[1], h2x, h2y)
+            val result = twoHandResize.commit(span)
+            twoHandTarget = null
+            if (target != null && !target.closed && result != null) {
+                target.preview = null
+                target.resizeTo(result.first, result.second)
+                buildWindow(target)
+            }
+        } else if (twoHandResize.active && (!handSeen || !handPressed)) {
+            cancelTwoHandResize()
+        }
+    }
+
+    private fun cancelTwoHandResize() {
+        if (!twoHandResize.active) return
+        twoHandResize.cancel()
+        val target = twoHandTarget
+        twoHandTarget = null
+        if (target != null && !target.closed) {
+            target.preview = null
+            buildWindow(target)
+        }
     }
 
     fun handPress() {
@@ -1045,6 +1109,8 @@ class Scene(
     }
 
     private fun abortActivePress(reason: String) {
+        cancelTwoHandResize()
+        directTap.cancel()
         val p = pressed
         val backup = grabBackup
         isDown = false
@@ -1351,6 +1417,27 @@ class Scene(
         hit = pick()
         val activeWin = pressed?.element?.window ?: pressed?.panel?.let { panel -> windows.firstOrNull { it.panel === panel } }
         if (isDown && activeWin != null && activeWin.closed) cancelInteraction("window_closed")
+        if (twoHandResize.active) {
+            val target = twoHandTarget
+            if (target != null && !target.closed && handSeen && hand2Seen) {
+                val h2x = (tips2[0] + tips2[2]) * 0.5f
+                val h2y = (tips2[1] + tips2[3]) * 0.5f
+                val span = HandInteraction.TwoHandResizeController.span(handNow[0], handNow[1], h2x, h2y)
+                twoHandResize.update(span)?.let { (nw, nh) ->
+                    target.preview = floatArrayOf(nw, nh)
+                    buildWindow(target)
+                }
+            } else {
+                cancelTwoHandResize()
+            }
+        } else if (handSeen && !handPressed && !headGaze && inputArbiter.allowsHandRay()) {
+            when (directTap.update(handDepth, hit?.t ?: -1f, handPressed, now)) {
+                HandInteraction.TapEvent.DOWN -> press(InputArbiter.Source.HAND)
+                HandInteraction.TapEvent.UP -> release(InputArbiter.Source.HAND)
+                HandInteraction.TapEvent.CANCEL -> cancelSource(InputArbiter.Source.HAND, "direct_tap_cancel")
+                HandInteraction.TapEvent.NONE -> Unit
+            }
+        }
         if (isDown) drag()
         updateDwell(dt)
         val over = hit?.element
@@ -1480,7 +1567,32 @@ class Scene(
             glUniform1f(quad["uParam"], ring)
             drawUnit()
         }
-        if (handSeen) drawFingertips(t)
+        if (handSeen && !headGaze && inputArbiter.allowsHandRay()) drawHandRay(t)
+        if (handSeen) drawFingertips(t, tips, closeness)
+        if (hand2Seen) drawFingertips(t, tips2, hand2Closeness)
+    }
+
+    /** Quest-style translucent ray line from the hand side toward the reticle/hit point. */
+    private fun drawHandRay(dist: Float) {
+        val seg = HandInteraction.buildRaySegment(eye[0], eye[1], eye[2], ray[0], ray[1], ray[2], dist)
+        Matrix.setIdentityM(model, 0)
+        Matrix.translateM(model, 0, seg.midX, seg.midY, seg.midZ)
+        Matrix.rotateM(model, 0, seg.yawDeg, 0f, 1f, 0f)
+        Matrix.rotateM(model, 0, seg.pitchDeg, 1f, 0f, 0f)
+        Matrix.rotateM(model, 0, 90f, 1f, 0f, 0f)
+        quad.use()
+        glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
+        glUniform1i(quad["uMode"], Shaders.SOLID)
+        val thick = if (isDown) 0.008f else 0.005f
+        glUniform2f(quad["uSize"], thick, seg.length)
+        glUniform1f(quad["uRadius"], thick * 0.5f)
+        glUniform1f(quad["uPad"], 0.002f)
+        glUniform1f(quad["uHover"], 0f)
+        glUniform1f(quad["uAlpha"], if (hit != null) 0.72f else 0.38f)
+        if (isDown) glUniform4f(quad["uColor"], 0.35f, 0.90f, 0.55f, 0.92f)
+        else if (hit?.element != null) glUniform4f(quad["uColor"], 0.55f, 0.85f, 1f, 0.88f)
+        else glUniform4f(quad["uColor"], 1f, 1f, 1f, 0.55f)
+        drawUnit()
     }
 
     private fun billboard(dir: FloatArray, t: Float) {
@@ -1491,19 +1603,18 @@ class Scene(
     }
 
     /** A marker on each fingertip; the selecting thumb and index finger stand out. */
-    private fun drawFingertips(depth: Float) {
+    private fun drawFingertips(depth: Float, pts: FloatArray, close: Float) {
         // The camera image sits at infinity; markers must too, so they line up with the finger in both eyes.
         val t = if (environment.realWorld) 20f else depth
-        val dir = FloatArray(3)
         for (i in 0 until 10 step 2) {
             val main = i < 4
-            toWorld(tips[i], tips[i + 1], dir)
-            billboard(dir, t)
+            toWorld(pts[i], pts[i + 1], rayDirScratch)
+            billboard(rayDirScratch, t)
             glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
             for (glow in 0..1) {
                 val size = t * (if (main) 0.022f else 0.012f) * if (glow == 0) 1.9f else 1f
                 glUniform1i(quad["uMode"], Shaders.SOLID)
-                if (main && closeness > 0.97f) glUniform4f(quad["uColor"], 0.35f, 0.9f, 0.5f, if (glow == 0) 0.25f else 0.95f)
+                if (main && close > 0.97f) glUniform4f(quad["uColor"], 0.35f, 0.9f, 0.5f, if (glow == 0) 0.25f else 0.95f)
                 else glUniform4f(quad["uColor"], 0.45f, 0.75f, 1f, (if (glow == 0) 0.22f else 0.95f) * if (main) 1f else 0.6f)
                 glUniform2f(quad["uSize"], size, size)
                 glUniform1f(quad["uRadius"], size / 2)

@@ -38,6 +38,7 @@ class CameraFeed(
     private val onError: (String) -> Unit,
     private val onHandCapturePose: (pose: FloatArray?, timeNs: Long, valid: Boolean) -> Unit = { _, _, _ -> },
     private val lookupPoseAt: (captureTimeNs: Long, outPose: FloatArray) -> Boolean = { _, _ -> false },
+    private val onSecondaryHand: (tips: FloatArray?, closeness: Float, depth: Float, pinched: Boolean) -> Unit = { _, _, _, _ -> },
 ) {
     /** While room scanning owns the camera, frames come from outside. */
     private val busy = AtomicBoolean()
@@ -73,6 +74,11 @@ class CameraFeed(
         private set
     @Volatile var cameraStatus = Diagnostics.CameraStatus.OFF
         private set
+    @Volatile var allowTwoHands = true
+    private var secondaryPinchDown = false
+    private var secondaryClosedFrames = 0
+    private var secondaryOpenFrames = 0
+    private var secondaryMissingFrames = 0
 
     fun setThermalPaused(paused: Boolean) {
         if (paused) {
@@ -304,6 +310,7 @@ class CameraFeed(
         val world = result.worldLandmarks().firstOrNull()
         if (hand == null || world == null) {
             handStatus = Diagnostics.HandStatus.SEARCHING
+            handleSecondaryHand(null, null, 0f, project)
             stats(null)
             return pinch.lost()
         }
@@ -339,6 +346,7 @@ class CameraFeed(
         val confidence = result.handedness().firstOrNull()?.firstOrNull()?.score() ?: 1f
         if (confidence < PinchDetector.MIN_CONFIDENCE) {
             handStatus = Diagnostics.HandStatus.LOW_CONFIDENCE
+            handleSecondaryHand(null, null, 0f, project)
             stats(null)
             return pinch.lowConfidence()
         }
@@ -347,6 +355,54 @@ class CameraFeed(
         stats(gap)
         onHandCapturePose(activeCapturePose?.copyOf(), activeCaptureTimeNs, activeCaptureValid)
         pinch.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm, confidence)
+        if (allowTwoHands && result.landmarks().size >= 2 && result.worldLandmarks().size >= 2) {
+            val conf2 = result.handedness().getOrNull(1)?.firstOrNull()?.score() ?: 1f
+            handleSecondaryHand(result.landmarks()[1], result.worldLandmarks()[1], conf2, project)
+        } else {
+            handleSecondaryHand(null, null, 0f, project)
+        }
+    }
+
+    private fun handleSecondaryHand(
+        hand: List<com.google.mediapipe.tasks.components.containers.NormalizedLandmark>?,
+        world: List<com.google.mediapipe.tasks.components.containers.Landmark>?,
+        confidence: Float,
+        project: (Float, Float, FloatArray, Int) -> Unit,
+    ) {
+        if (hand == null || world == null || confidence < PinchDetector.MIN_CONFIDENCE) {
+            if (++secondaryMissingFrames >= 4) {
+                secondaryClosedFrames = 0
+                secondaryOpenFrames = 0
+                secondaryPinchDown = false
+                onSecondaryHand(null, 0f, 0f, false)
+            }
+            return
+        }
+        secondaryMissingFrames = 0
+        fun dist2(a: Int, b: Int) = sqrt(
+            (world[a].x() - world[b].x()).let { it * it } + (world[a].y() - world[b].y()).let { it * it } +
+                (world[a].z() - world[b].z()).let { it * it },
+        )
+        val gap = dist2(4, 8) / dist2(0, 9).coerceAtLeast(0.01f)
+        val tips2 = FloatArray(10)
+        for ((i, joint) in TIPS.withIndex()) project(hand[joint].x(), hand[joint].y(), tips2, i * 2)
+        val close = ((PinchDetector.FAR - gap) / (PinchDetector.FAR - PinchDetector.CLOSE)).coerceIn(0f, 1f)
+        if (!secondaryPinchDown) {
+            secondaryClosedFrames = if (gap < PinchDetector.CLOSE) secondaryClosedFrames + 1 else 0
+            if (secondaryClosedFrames >= 2) secondaryPinchDown = true
+        } else {
+            secondaryOpenFrames = if (gap > PinchDetector.OPEN) secondaryOpenFrames + 1 else 0
+            if (secondaryOpenFrames >= 2) secondaryPinchDown = false
+        }
+        var real = 0f; var seen = 0f
+        val a = FloatArray(2); val b = FloatArray(2)
+        for ((p, q) in PALM) {
+            real += hypot(world[p].x() - world[q].x(), world[p].y() - world[q].y())
+            project(hand[p].x(), hand[p].y(), a, 0)
+            project(hand[q].x(), hand[q].y(), b, 0)
+            seen += hypot(a[0] - b[0], a[1] - b[1])
+        }
+        onSecondaryHand(tips2, close, real / seen.coerceAtLeast(0.01f), secondaryPinchDown)
     }
 
     /** Only numbers are logged, for tuning; images are never stored. */
@@ -365,7 +421,7 @@ class CameraFeed(
             HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").setDelegate(delegate).build())
                 .setRunningMode(RunningMode.VIDEO)
-                .setNumHands(1)
+                .setNumHands(2)
                 .setMinHandDetectionConfidence(0.4f)
                 // Confidence drops when fingers touch; don't drop the hand right away.
                 .setMinHandPresenceConfidence(0.35f)
