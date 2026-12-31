@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Pix</string>
+    <string name="pix_pairing_accessibility_label">Pix Auto-Pair Helper (Optional)</string>
+    <string name="pix_pairing_accessibility_desc">Optional one-time helper. Only watches Android Settings while you tap Auto-Pair in Pix to read the Wireless Debugging 6-digit pairing code and port. Never watches other apps, never stores or uploads the code, and automatically disables itself after pairing.</string>
 </resources>

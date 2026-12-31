@@ -71,5 +71,20 @@
         <receiver
             android:name=".PixPairingReceiver"
             android:exported="false" />
+
+        <!-- Strictly opt-in, Settings-only, self-disabling Accessibility helper for one-tap pairing.
+             Protected by BIND_ACCESSIBILITY_SERVICE so only the Android OS can bind it. -->
+        <service
+            android:name=".PixPairingAccessibilityService"
+            android:exported="true"
+            android:label="@string/pix_pairing_accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/pix_pairing_accessibility" />
+        </service>
     </application>
 </manifest>

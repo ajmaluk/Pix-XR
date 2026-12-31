@@ -52,6 +52,8 @@ object PixPairingCoordinator {
     const val ACTION_SUBMIT_CODE = "in.uthakkan.pix.ACTION_SUBMIT_PAIRING_CODE"
     const val ACTION_CANCEL = "in.uthakkan.pix.ACTION_CANCEL_PAIRING"
 
+    private const val AUTO_PAIR_WINDOW_MS = 120_000L
+
     private val worker = Executors.newSingleThreadExecutor()
     private val listeners = CopyOnWriteArrayList<(Status) -> Unit>()
     private val reconnectInFlight = AtomicBoolean(false)
@@ -60,6 +62,9 @@ object PixPairingCoordinator {
         private set
     @Volatile private var pairingPort: Int? = null
     @Volatile private var connectPort: Int? = null
+    @Volatile private var autoPairArmedUntilMs = 0L
+    @Volatile var autoPairPromptDisable = false
+        private set
     @android.annotation.SuppressLint("StaticFieldLeak")
     private var pairingMdns: AdbMdns? = null
     @android.annotation.SuppressLint("StaticFieldLeak")
@@ -129,11 +134,42 @@ object PixPairingCoordinator {
         discoveryActive = false
     }
 
+    fun isAutoPairArmed(): Boolean =
+        autoPairArmedUntilMs > android.os.SystemClock.uptimeMillis()
+
+    fun armAutoPair() {
+        autoPairArmedUntilMs = android.os.SystemClock.uptimeMillis() + AUTO_PAIR_WINDOW_MS
+        autoPairPromptDisable = false
+    }
+
+    fun disarmAutoPair() {
+        autoPairArmedUntilMs = 0L
+    }
+
+    /** Begins one-tap Auto-Pair (Accessibility armed for 120s + fallback RemoteInput notification). */
+    fun beginAutoPairFlow(context: Context) {
+        val app = context.applicationContext
+        autoAdvancedAck = false
+        pairingPort = null
+        armAutoPair()
+        startDiscovery(app)
+        update(
+            Status(
+                phase = Phase.AWAITING_CODE,
+                message = "Auto-Pair active: open 'Pair device with pairing code'. Fallback notification is ready too.",
+                pairingPortFound = pairingPort != null,
+                connectPortFound = connectPort != null,
+            ),
+        )
+        postPairingNotification(app, "Auto-Pair watching Settings — or enter 6 digits here if blocked", retry = false)
+    }
+
     /** Begins one-tap pairing flow: keeps mDNS live and posts inline RemoteInput notification. */
     fun beginPairingFlow(context: Context) {
         val app = context.applicationContext
         autoAdvancedAck = false
         pairingPort = null
+        disarmAutoPair()
         startDiscovery(app)
         update(
             Status(
@@ -148,6 +184,8 @@ object PixPairingCoordinator {
 
     fun cancelPairing(context: Context) {
         val app = context.applicationContext
+        disarmAutoPair()
+        PixPairingAccessibilityService.requestDisableSelf()
         cancelNotification(app)
         stopDiscovery()
         if (!PixBridgeSession.isConnected) {
@@ -155,46 +193,95 @@ object PixPairingCoordinator {
         }
     }
 
-    /** Auto-submits pairing code from notification RemoteInput, split-screen box, or clipboard chip. */
-    fun submitPairingCode(context: Context, rawCode: String, onDone: (() -> Unit)? = null) {
+    /** Called strictly by [PixPairingAccessibilityService] with transient in-memory code/port (never logged/stored). */
+    fun submitAutoPaired(
+        context: Context,
+        rawCode: String,
+        explicitPairingPort: Int?,
+        onResult: (Boolean) -> Unit,
+    ) {
+        var succeeded = false
+        submitPairingCode(
+            context = context,
+            rawCode = rawCode,
+            explicitPairingPort = explicitPairingPort,
+            fromAccessibility = true,
+            onSuccessFlag = { ok -> succeeded = ok },
+            onDone = {
+                if (succeeded) {
+                    autoPairPromptDisable = PixPairingAccessibilityService.isEnabled(context)
+                }
+                onResult(succeeded)
+            },
+        )
+    }
+
+    /** Auto-submits pairing code from notification RemoteInput, split-screen box, clipboard chip, or Accessibility helper. */
+    fun submitPairingCode(
+        context: Context,
+        rawCode: String,
+        explicitPairingPort: Int? = null,
+        fromAccessibility: Boolean = false,
+        onSuccessFlag: ((Boolean) -> Unit)? = null,
+        onDone: (() -> Unit)? = null,
+    ) {
         val app = context.applicationContext
         val code = PixBridge.validatePairingCode(rawCode)
         if (code == null) {
             update(status.copy(phase = Phase.FAILED, message = "Enter exactly 6 digits."))
             postPairingNotification(app, "Code must be 6 digits — try again", retry = true)
+            onSuccessFlag?.invoke(false)
             onDone?.invoke()
             return
         }
         startDiscovery(app)
         worker.execute {
+            var ok = false
             try {
                 autoAdvancedAck = false
                 val client = PixAdbClient.getInstance(app)
-                update(status.copy(phase = Phase.PAIRING, message = "Finding pairing dialog automatically…"))
+                update(status.copy(phase = Phase.PAIRING, message = if (fromAccessibility) "Auto-Pair detected dialog — pairing…" else "Finding pairing dialog automatically…"))
                 postStatusNotification(app, "Pix Bridge", "Pairing securely on 127.0.0.1…")
 
-                val pPort = pairingPort ?: client.discoverLocalPort(AdbMdns.SERVICE_TYPE_TLS_PAIRING, 10_000L)
+                val candidatePort = explicitPairingPort?.takeIf { PixBridge.isValidPort(it) }
+                    ?: pairingPort
+                    ?: client.discoverLocalPort(AdbMdns.SERVICE_TYPE_TLS_PAIRING, 10_000L)
                     ?: error("Pairing dialog not detected. Keep 'Pair device with pairing code' open and try again.")
-                pairingPort = pPort
+                pairingPort = candidatePort
 
                 update(status.copy(phase = Phase.PAIRING, message = "Pairing over TLS 1.3 + SPAKE2…", pairingPortFound = true))
-                val pairRes = client.pairLoopback(pPort, code)
+                var pairRes = client.pairLoopback(candidatePort, code)
+                // If an Accessibility-parsed port differed from live mDNS port, fall back once via mDNS.
+                if (pairRes.isFailure && explicitPairingPort != null) {
+                    val mdnsPort = client.discoverLocalPort(AdbMdns.SERVICE_TYPE_TLS_PAIRING, 4_000L)
+                    if (mdnsPort != null && mdnsPort != candidatePort) {
+                        pairingPort = mdnsPort
+                        pairRes = client.pairLoopback(mdnsPort, code)
+                    }
+                }
                 if (pairRes.isFailure) throw pairRes.exceptionOrNull() ?: IllegalStateException("Pairing failed")
 
                 connectStartAndVerify(app, client, fromPairing = true)
+                disarmAutoPair()
+                if (fromAccessibility || PixPairingAccessibilityService.isEnabled(app)) {
+                    PixPairingAccessibilityService.requestDisableSelf()
+                    autoPairPromptDisable = PixPairingAccessibilityService.isEnabled(app)
+                }
+                ok = true
             } catch (t: Throwable) {
                 val msg = t.message?.take(120) ?: "Pairing failed"
-                Log.w("Pix", "Pairing pipeline failed: $msg", t)
+                Log.w("Pix", "Pairing pipeline failed: $msg")
                 update(
                     Status(
                         phase = Phase.FAILED,
-                        message = msg,
+                        message = if (fromAccessibility) "Auto-Pair failed ($msg). Enter 6 digits in notification." else msg,
                         pairingPortFound = pairingPort != null,
                         connectPortFound = connectPort != null,
                     ),
                 )
-                postPairingNotification(app, "Failed: $msg", retry = true)
+                postPairingNotification(app, "Fallback: enter 6 digits ($msg)", retry = true)
             } finally {
+                onSuccessFlag?.invoke(ok)
                 onDone?.invoke()
             }
         }

@@ -42,3 +42,14 @@ Package: `in.uthakkan.pix` (label: **Pix**)
 - Opening a real app window (e.g. Chrome/Files) inside VR via Pix Bridge on One UI + Ajmal's acceptance video (no Shizuku).
 - Post-reboot Wireless Debugging toggle behavior and auto-reconnect reliability on One UI.
 - Irusu Play VR Ultra optics, thermal ramp/cutoffs, real ARCore room scan, MediaPipe hand latency, Malayalam IME, BT controller, and DemoRecorder hardware MP4 encoding.
+
+## 4. Optional Consented Accessibility Auto-Pair Helper
+
+Added strictly **opt-in** helper (`PixPairingAccessibilityService.kt`, `PairingDialogParser.kt`, `res/xml/pix_pairing_accessibility.xml`) per follow-up request:
+- **Explicit consent dialog** on P3 (`Auto-Pair (Accessibility, optional)`): clearly discloses scope before opening Android Accessibility Settings; user can always pick `Use notification` instead.
+- **Strictly Settings-only (`android:packageNames="com.android.settings"`):** Android blocks events from all other apps. Service also enforces `event.packageName == "com.android.settings"`, `root.packageName == "com.android.settings"`, no gestures/screenshots/key-filtering, and a **120 s armed window** (`armed=false` returns immediately without reading any node).
+- **Strict pairing-dialog-only parser (`PairingDialogParserTest`: 5/5 passed):** Requires BOTH a pairing-code cue AND an `IP address & Port` cue; rejects Bluetooth, Screen lock PIN, Wi-Fi, and About phone screens; never logs, stores, or caches the 6-digit code; still connects strictly over `127.0.0.1` regardless of displayed LAN IP.
+- **Auto-disarm + `disableSelf()` + reminder card:** Disarms immediately before submitting; calls `disableSelf()` after pairing; if an OEM leaves it enabled, P3/P4/P9 display `Turn off Auto-Pair helper -> Open Accessibility Settings`.
+- **Fallback always ready:** Posts the `RemoteInput` notification simultaneously so One UI blocking accessibility text never traps the user.
+- **Verification:** **77/77 unit tests passed across 21 suites**, **0 Lint errors** (33 notes), **zero new `<uses-permission>` entries** (`BIND_ACCESSIBILITY_SERVICE` strictly on `<service>`). Verified live on API 35 emulator: service binds as `Pix Auto-Pair Helper (Optional)` with `armed=false`, `f2_p6.png` `Performance` chip unclipped, and `f2_p3_remind.png` reminder card renders cleanly when `PixBridgeServer` is connected with helper still enabled.
+- **A54 proof needed:** Samsung One UI Accessibility toggle UX (including any "Restricted settings" sideload warning for APKs installed outside Play Store), whether One UI exposes the Wireless Debugging pairing dialog nodes to Accessibility, end-to-end auto-pair + `disableSelf()` on A54, and fallback notification if One UI blocks it.

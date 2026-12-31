@@ -47,6 +47,8 @@ class StartActivity : ComponentActivity() {
     private var pendingStereo = true
     private var pendingLaunchCamera = false
     private var pendingPairLaunch = false
+    private var pendingAutoPairLaunch = false
+    private var pendingAutoPairAfterEnable = false
     private var lastAutoSubmitCode = ""
     private var bridgeStatusView: TextView? = null
     private var bridgeSubView: TextView? = null
@@ -79,11 +81,16 @@ class StartActivity : ComponentActivity() {
     }
 
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (pendingPairLaunch) {
-            pendingPairLaunch = false
-            launchPairingSettings(showHintIfNoNotif = !granted)
-        } else {
-            renderPage()
+        when {
+            pendingAutoPairLaunch -> {
+                pendingAutoPairLaunch = false
+                launchAutoPairSettings(showHintIfNoNotif = !granted)
+            }
+            pendingPairLaunch -> {
+                pendingPairLaunch = false
+                launchPairingSettings(showHintIfNoNotif = !granted)
+            }
+            else -> renderPage()
         }
     }
 
@@ -152,6 +159,11 @@ class StartActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (pendingAutoPairAfterEnable && PixPairingAccessibilityService.isEnabled(this)) {
+            pendingAutoPairAfterEnable = false
+            startAutoPairNow()
+            return
+        }
         val report = runCatching { PixBridge.probe(this) }.getOrNull()
         if (report != null && !report.bridgeReady && report.bridgePaired && report.wirelessDebuggingEnabled != false) {
             PixPairingCoordinator.autoReconnectIfPaired(this, userInitiated = false)
@@ -403,6 +415,7 @@ class StartActivity : ComponentActivity() {
 
         when {
             connected -> {
+                maybeAddDisableAccessibilityReminder()
                 card {
                     addView(bulletLine("Virtual displays enabled (up to 3 windows)"))
                     addView(bulletLine("Single-client lock · only Pix can connect"))
@@ -459,11 +472,23 @@ class StartActivity : ComponentActivity() {
             }
 
             else -> {
+                val a11yEnabled = PixPairingAccessibilityService.isEnabled(this)
                 card {
                     addView(stepChip("1", "Tap Pair Pix Bridge below"))
                     addView(stepChip("2", "Tap 'Pair device with pairing code'"))
-                    addView(stepChip("3", "Type the 6 digits in the Pix notification"))
+                    addView(stepChip("3", if (a11yEnabled) "Auto-Pair reads dialog & connects" else "Enter 6 digits in the Pix notification"))
                 }
+
+                // Optional consented Accessibility Auto-Pair (falls back to notification if One UI blocks).
+                bodyContainer.addView(
+                    button(
+                        if (a11yEnabled) "Auto-Pair Now (Accessibility)" else "Auto-Pair (Accessibility, optional)",
+                        false,
+                    ) {
+                        if (a11yEnabled) startAutoPairNow() else showAutoPairConsentDialog()
+                    },
+                    params(bottom = 10),
+                )
 
                 // Split-screen / direct 6-digit code entry (NO port field; auto-submits on 6th digit).
                 val clipCode = readClipboardSixDigitCode()
@@ -573,6 +598,66 @@ class StartActivity : ComponentActivity() {
         else -> "Ports are detected automatically via mDNS. You only enter the 6-digit code."
     }
 
+    private fun startAutoPairNow() {
+        lastAutoSubmitCode = ""
+        if (!PixPairingCoordinator.notificationsAllowed(this)) {
+            pendingAutoPairLaunch = true
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            launchAutoPairSettings(showHintIfNoNotif = false)
+        }
+    }
+
+    private fun launchAutoPairSettings(showHintIfNoNotif: Boolean) {
+        PixPairingCoordinator.beginAutoPairFlow(this)
+        Toast.makeText(
+            this,
+            if (showHintIfNoNotif) "Auto-Pair watching Settings (notifications off)" else "Open 'Pair device with pairing code' — Pix will connect automatically",
+            Toast.LENGTH_LONG,
+        ).show()
+        openWirelessDebugging()
+        renderPage()
+    }
+
+    private fun showAutoPairConsentDialog() {
+        val message = "Optional helper for one-tap pairing:\n\n" +
+            "• Only watches Android Settings (no other apps)\n" +
+            "• Reads only the Wireless Debugging pairing dialog\n" +
+            "• Never stores, logs, or uploads the 6-digit code\n" +
+            "• Disables itself automatically right after pairing\n" +
+            "• Notification entry stays ready if One UI blocks it\n\n" +
+            "Enable 'Pix Auto-Pair Helper (Optional)' in Accessibility Settings?"
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Enable Auto-Pair?")
+            .setMessage(message)
+            .setPositiveButton("I agree · Enable") { _, _ ->
+                pendingAutoPairAfterEnable = true
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }.onFailure {
+                    pendingAutoPairAfterEnable = false
+                    Toast.makeText(this, "Could not open Accessibility Settings", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Use notification") { _, _ ->
+                startOneTapPairing()
+            }
+            .show()
+    }
+
+    private fun maybeAddDisableAccessibilityReminder() {
+        if (!PixPairingAccessibilityService.isEnabled(this)) return
+        card {
+            addView(label("Turn off Auto-Pair helper", 15.5f, 700))
+            addView(label("Pairing is done. Disable Accessibility helper for privacy.", 13f, 400, 0.82f).apply {
+                setPadding(0, dp(4), 0, dp(10))
+            })
+            addView(button("Open Accessibility Settings", false) {
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            })
+        }
+    }
+
     private fun startOneTapPairing() {
         lastAutoSubmitCode = ""
         if (!PixPairingCoordinator.notificationsAllowed(this)) {
@@ -608,6 +693,7 @@ class StartActivity : ComponentActivity() {
     // ---------------------------------------------------------------- P4: Input
 
     private fun renderInput() {
+        maybeAddDisableAccessibilityReminder()
         bodyContainer.addView(label("How you select", 30f, 750))
         bodyContainer.addView(label("Volume-up, BT controller, mouse, and headset button always work.", 14.5f, 400, 0.78f).apply { setPadding(0, dp(4), 0, dp(18)) })
 
@@ -736,6 +822,7 @@ class StartActivity : ComponentActivity() {
     private fun renderReady(report: PixBridge.CapabilityReport?) {
         val bridgeOk = report?.bridgeReady == true
         val camOk = report?.cameraPermission == true
+        maybeAddDisableAccessibilityReminder()
         bodyContainer.addView(heroBadge(if (bridgeOk && camOk) "✓" else "VR", bridgeOk && camOk))
         bodyContainer.addView(label("Ready to enter Pix", 32f, 750).apply { gravity = Gravity.CENTER })
         bodyContainer.addView(label("Place your phone inside your headset when ready.", 15f, 400, 0.78f).apply {
